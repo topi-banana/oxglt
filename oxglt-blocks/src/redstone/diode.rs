@@ -9,7 +9,7 @@
 use oxglt_core::{cluster::Cluster, scheduler::TickPriority};
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
-use super::{REPEATER_BASE, REPEATER_COUNT, wire};
+use super::{COMPARATOR_BASE, COMPARATOR_COUNT, REPEATER_BASE, REPEATER_COUNT, wire};
 
 /// FACING index in `Direction.Plane.HORIZONTAL` order (NORTH, SOUTH, WEST, EAST).
 pub const fn horizontal_facing_index(direction: Direction) -> u16 {
@@ -56,12 +56,18 @@ pub const fn counter_clockwise(direction: Direction) -> Direction {
 /// `DiodeBlock#isDiode`: a repeater or a comparator.
 pub const fn is_diode(state: BlockState) -> bool {
     let raw = state.raw();
-    raw >= REPEATER_BASE && raw < REPEATER_BASE + REPEATER_COUNT
+    (raw >= REPEATER_BASE && raw < REPEATER_BASE + REPEATER_COUNT)
+        || (raw >= COMPARATOR_BASE && raw < COMPARATOR_BASE + COMPARATOR_COUNT)
 }
 
 /// The FACING of a diode state.
 pub const fn diode_facing(state: BlockState) -> Direction {
-    horizontal_facing_from_index((state.raw() - REPEATER_BASE) / 16)
+    let raw = state.raw();
+    if raw >= REPEATER_BASE && raw < REPEATER_BASE + REPEATER_COUNT {
+        horizontal_facing_from_index((raw - REPEATER_BASE) / 16)
+    } else {
+        horizontal_facing_from_index((raw - COMPARATOR_BASE) / 64)
+    }
 }
 
 /// `DiodeBlock#getInputSignal`: the signal from the block toward FACING, or the
@@ -109,6 +115,16 @@ fn get_alternate_signal_at<const N: usize>(
     diodes_only: bool,
 ) -> i32 {
     let state = cluster.get_block_state(pos).unwrap_or(BlockState::AIR);
+    // A wire contributes its POWER, read directly like `get_input_signal` does so
+    // a wire's transient `shouldSignal == false` (while it measures its own
+    // power) does not zero the side input. Only diodes count toward the lock.
+    if wire::is_wire(state) {
+        return if diodes_only {
+            0
+        } else {
+            wire::wire_power(state) as i32
+        };
+    }
     let is_input = if diodes_only {
         is_diode(state)
     } else {
@@ -121,9 +137,6 @@ fn get_alternate_signal_at<const N: usize>(
         return 0;
     }
     // A redstone block would always read 15; that block is not registered yet.
-    if wire::is_wire(state) {
-        return wire::wire_power(state) as i32;
-    }
     cluster.get_direct_signal(pos, direction)
 }
 

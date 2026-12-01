@@ -1,10 +1,12 @@
-//! Redstone components: dust (wire), torches, wall torches and repeaters.
+//! Redstone components: dust (wire), torches, wall torches, repeaters and
+//! comparators.
 //!
 //! Block state ids are assigned by this crate because there is no block-state
 //! registry yet. Each block owns a contiguous range; the layout within a range
 //! mirrors vanilla's `StateDefinition` ordering (the last property varies
 //! fastest). `AIR` is id 0 and is left untouched.
 
+pub mod comparator;
 pub mod diode;
 pub mod repeater;
 pub mod torch;
@@ -14,6 +16,7 @@ pub mod wire;
 use oxglt_core::palette::Palette;
 use oxglt_util::blockstate::BlockState;
 
+pub use comparator::{COMPARATOR, ComparatorBlock};
 pub use repeater::{REPEATER, RepeaterBlock};
 pub use torch::{REDSTONE_TORCH, RedstoneTorchBlock};
 pub use wall_torch::{WALL_REDSTONE_TORCH, WallRedstoneTorchBlock};
@@ -54,6 +57,10 @@ pub const WALL_TORCH_COUNT: u16 = 4 * 2; // 8
 // Repeater: FACING (4 horizontal), DELAY (4), LOCKED (2) then POWERED (2).
 pub const REPEATER_BASE: u16 = WALL_TORCH_BASE + WALL_TORCH_COUNT;
 pub const REPEATER_COUNT: u16 = 4 * 4 * 2 * 2; // 64
+// Comparator: FACING (4 horizontal), MODE (2), POWERED (2) then OUTPUT (16).
+// OUTPUT stands in for vanilla's ComparatorBlockEntity output signal.
+pub const COMPARATOR_BASE: u16 = REPEATER_BASE + REPEATER_COUNT;
+pub const COMPARATOR_COUNT: u16 = 4 * 2 * 2 * 16; // 256
 
 /// Registers all redstone block states.
 pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
@@ -69,11 +76,15 @@ pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
     for i in 0..REPEATER_COUNT {
         palette.register(BlockState::new(REPEATER_BASE + i), &REPEATER);
     }
+    for i in 0..COMPARATOR_COUNT {
+        palette.register(BlockState::new(COMPARATOR_BASE + i), &COMPARATOR);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comparator::{ComparatorMode, comparator_output, comparator_powered, comparator_state};
     use oxglt_core::{
         block::{Block, ConductorArgs},
         cluster::Cluster,
@@ -306,6 +317,143 @@ mod tests {
             3,
         );
         assert!(is_repeater(c.get_block_state(pos(0, 1, 0)).unwrap()));
+
+        c.set_block(pos(0, 0, 0), BlockState::AIR, 3);
+        assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
+    }
+
+    #[test]
+    fn comparator_compare_mode_passes_input_strength() {
+        let mut c = cluster();
+        for x in 0..5 {
+            c.set_block(pos(x, 0, 0), SOLID, 3);
+        }
+        // Torch -> wire(15) -> wire(14) feeds the comparator input; output east.
+        c.set_block(pos(0, 1, 0), torch_state(true), 3);
+        c.set_block(pos(1, 1, 0), DEFAULT_WIRE, 3);
+        c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3);
+        c.set_block(
+            pos(3, 1, 0),
+            comparator_state(Direction::West, ComparatorMode::Compare, false, 0),
+            3,
+        );
+        c.set_block(pos(4, 1, 0), DEFAULT_WIRE, 3);
+        for _ in 0..4 {
+            c.tick();
+        }
+        assert!(comparator_powered(c.get_block_state(pos(3, 1, 0)).unwrap()));
+        // Unlike a repeater, the comparator emits the input strength (14), not 15.
+        assert_eq!(power_at(&c, 4), 14);
+        assert_eq!(
+            comparator_output(c.get_block_state(pos(3, 1, 0)).unwrap()),
+            14
+        );
+    }
+
+    #[test]
+    fn comparator_turns_off_when_input_removed() {
+        let mut c = cluster();
+        for x in 0..3 {
+            c.set_block(pos(x, 0, 0), SOLID, 3);
+        }
+        c.set_block(pos(0, 1, 0), torch_state(true), 3);
+        c.set_block(
+            pos(1, 1, 0),
+            comparator_state(Direction::West, ComparatorMode::Compare, false, 0),
+            3,
+        );
+        c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3);
+        for _ in 0..3 {
+            c.tick();
+        }
+        assert!(comparator_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+
+        c.set_block(pos(0, 1, 0), BlockState::AIR, 3);
+        for _ in 0..4 {
+            c.tick();
+        }
+        assert!(!comparator_powered(
+            c.get_block_state(pos(1, 1, 0)).unwrap()
+        ));
+        assert_eq!(power_at(&c, 2), 0);
+    }
+
+    #[test]
+    fn comparator_mode_changes_equal_input_output() {
+        let setup = |mode| {
+            let mut c = cluster();
+            for p in [pos(0, 0, 0), pos(1, 0, 0), pos(1, 0, 1), pos(2, 0, 0)] {
+                c.set_block(p, SOLID, 3);
+            }
+            c.set_block(pos(0, 1, 0), torch_state(true), 3); // input (west) = 15
+            c.set_block(pos(1, 1, 1), torch_state(true), 3); // side (south) = 15
+            c.set_block(
+                pos(1, 1, 0),
+                comparator_state(Direction::West, mode, false, 0),
+                3,
+            );
+            c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3); // output (east)
+            for _ in 0..4 {
+                c.tick();
+            }
+            c
+        };
+        // Equal input and side: COMPARE passes the input through, SUBTRACT is off.
+        let compare = setup(ComparatorMode::Compare);
+        assert!(comparator_powered(
+            compare.get_block_state(pos(1, 1, 0)).unwrap()
+        ));
+        assert_eq!(power_at(&compare, 2), 15);
+        let subtract = setup(ComparatorMode::Subtract);
+        assert!(!comparator_powered(
+            subtract.get_block_state(pos(1, 1, 0)).unwrap()
+        ));
+        assert_eq!(power_at(&subtract, 2), 0);
+    }
+
+    #[test]
+    fn comparator_subtract_mode_subtracts_side_signal() {
+        let mut c = cluster();
+        for p in [
+            pos(0, 0, 0),
+            pos(1, 0, 0),
+            pos(1, 0, 1),
+            pos(1, 0, 2),
+            pos(1, 0, 3),
+            pos(2, 0, 0),
+        ] {
+            c.set_block(p, SOLID, 3);
+        }
+        c.set_block(pos(0, 1, 0), torch_state(true), 3); // input (west) = 15
+        // Side chain south of the comparator: torch -> wire(15) -> wire(14).
+        c.set_block(pos(1, 1, 3), torch_state(true), 3);
+        c.set_block(pos(1, 1, 2), DEFAULT_WIRE, 3);
+        c.set_block(pos(1, 1, 1), DEFAULT_WIRE, 3);
+        c.set_block(
+            pos(1, 1, 0),
+            comparator_state(Direction::West, ComparatorMode::Subtract, false, 0),
+            3,
+        );
+        c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3); // output (east)
+        for _ in 0..6 {
+            c.tick();
+        }
+        assert!(comparator_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+        assert_eq!(power_at(&c, 2), 1); // 15 - 14
+    }
+
+    #[test]
+    fn comparator_breaks_when_support_removed() {
+        let mut c = cluster();
+        c.set_block(pos(0, 0, 0), SOLID, 3);
+        c.set_block(
+            pos(0, 1, 0),
+            comparator_state(Direction::North, ComparatorMode::Compare, false, 0),
+            3,
+        );
+        assert!(comparator::is_comparator(
+            c.get_block_state(pos(0, 1, 0)).unwrap()
+        ));
 
         c.set_block(pos(0, 0, 0), BlockState::AIR, 3);
         assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
