@@ -1,8 +1,8 @@
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
-use core::cmp::Ordering;
 
 use oxglt_util::pos::BlockPos;
 
@@ -18,6 +18,10 @@ pub enum TickPriority {
     ExtremelyLow = 3,
 }
 
+/// Number of slots in the rolling buffer. Delays below this live in the ring;
+/// larger delays fall back to `far` until they come within range.
+const RING_SIZE: usize = 1024;
+
 struct Scheduled<T> {
     priority: TickPriority,
     sub_tick_order: u64,
@@ -26,24 +30,42 @@ struct Scheduled<T> {
     value: T,
 }
 
-/// A tick scheduler equivalent to the per-level `LevelTicks` used by
-/// Minecraft. Ticks are allowed to have any delay; they are not restricted to
-/// a fixed-size ring buffer.
+/// A tick scheduler equivalent to the per-level `LevelTicks` used by Minecraft.
+///
+/// Ticks are always scheduled at `current_tick` or later and time advances one
+/// tick at a time, so pending ticks live in a rolling buffer of `RING_SIZE`
+/// buckets indexed by `trigger_tick % RING_SIZE`. Each tick consumes exactly one
+/// bucket, so the hot path does no allocation and only sorts the ticks that are
+/// actually due. Delays beyond the ring are kept in `far` and promoted into the
+/// ring as they come within range; ticks left over by the per-tick cap stay
+/// sorted in `carry` and are processed first on the following tick.
 pub struct TickScheduler<T> {
     current_tick: u64,
     next_sub_tick_order: u64,
-    schedules: BTreeMap<u64, Vec<Scheduled<T>>>,
+    /// Rolling buffer of buckets for trigger ticks in
+    /// `(current_tick, current_tick + RING_SIZE)`.
+    ring: Box<[Vec<Scheduled<T>>]>,
+    /// Ticks scheduled `RING_SIZE` or more ahead, keyed by trigger tick.
+    far: BTreeMap<u64, Vec<Scheduled<T>>>,
+    /// Sorted leftovers from the per-tick cap (and ticks scheduled for the
+    /// current tick), processed before the ring on the next tick.
+    carry: Vec<Scheduled<T>>,
     /// Mirrors `LevelChunkTicks#ticksPerPosition`: a block/fluid type can only
     /// have one pending tick per position.
     scheduled: BTreeSet<(BlockPos, T)>,
 }
 
 impl<T> TickScheduler<T> {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             current_tick: 0,
             next_sub_tick_order: 0,
-            schedules: BTreeMap::new(),
+            ring: core::iter::repeat_with(Vec::new)
+                .take(RING_SIZE)
+                .collect::<Vec<Vec<Scheduled<T>>>>()
+                .into_boxed_slice(),
+            far: BTreeMap::new(),
+            carry: Vec::new(),
             scheduled: BTreeSet::new(),
         }
     }
@@ -76,48 +98,51 @@ impl<T: Ord + Clone> TickScheduler<T> {
     /// Minecraft's `LevelTicks#tick(currentTick, maxTicksToProcess, ...)`.
     pub fn tick_limited(&mut self, max_ticks: usize) -> Schedules<T> {
         self.current_tick = self.current_tick.saturating_add(1);
+        let current = self.current_tick;
 
-        let due_keys: Vec<u64> = self
-            .schedules
-            .range(..=self.current_tick)
-            .map(|(&trigger_tick, _)| trigger_tick)
-            .collect();
-
-        let mut due = Vec::new();
-        for trigger_tick in due_keys {
-            if let Some(mut scheduled) = self.schedules.remove(&trigger_tick) {
-                due.append(&mut scheduled);
+        // Promote far ticks that now fall within the ring window, refilling the
+        // slots consumed on previous ticks.
+        let window_end = current.saturating_add(RING_SIZE as u64);
+        while let Some((&tick, _)) = self.far.first_key_value() {
+            if tick >= window_end {
+                break;
             }
+            let (tick, mut entries) = self.far.pop_first().unwrap();
+            self.ring[(tick % RING_SIZE as u64) as usize].append(&mut entries);
         }
 
-        due.sort_unstable_by(|a, b| match a.trigger_tick.cmp(&b.trigger_tick) {
-            Ordering::Equal => match a.priority.cmp(&b.priority) {
-                Ordering::Equal => a.sub_tick_order.cmp(&b.sub_tick_order),
-                ordering => ordering,
-            },
-            ordering => ordering,
+        // Consume this tick's bucket. `carry` holds trigger ticks <= current and
+        // the bucket holds trigger tick == current, so concatenating and sorting
+        // yields Minecraft's order without touching any future bucket.
+        let mut bucket = core::mem::take(&mut self.ring[(current % RING_SIZE as u64) as usize]);
+        let mut due = if self.carry.is_empty() {
+            bucket
+        } else {
+            let mut due = core::mem::take(&mut self.carry);
+            due.append(&mut bucket);
+            due
+        };
+        due.sort_unstable_by(|a, b| {
+            a.trigger_tick
+                .cmp(&b.trigger_tick)
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.sub_tick_order.cmp(&b.sub_tick_order))
         });
 
+        // Keep only up to `max_ticks`; the sorted rest stays in `carry` for the
+        // next tick instead of being re-inserted into a map.
         if due.len() > max_ticks {
-            for scheduled in due.split_off(max_ticks) {
-                self.schedules
-                    .entry(scheduled.trigger_tick)
-                    .or_default()
-                    .push(scheduled);
-            }
+            self.carry = due.split_off(max_ticks);
         }
 
-        let mut result = Vec::with_capacity(due.len());
-        for scheduled in due {
+        for scheduled in &due {
             self.scheduled
                 .remove(&(scheduled.pos, scheduled.value.clone()));
-            result.push((scheduled.pos, scheduled.value));
         }
 
-        // `Schedules` is a stack-based iterator; reverse the vector so that
-        // popping from it yields the sorted order above.
-        result.reverse();
-        Schedules(result)
+        Schedules {
+            inner: due.into_iter(),
+        }
     }
 
     /// Schedules `value` to tick after `ticks_after` game ticks.
@@ -141,16 +166,21 @@ impl<T: Ord + Clone> TickScheduler<T> {
         let sub_tick_order = self.next_sub_tick_order;
         self.next_sub_tick_order = self.next_sub_tick_order.wrapping_add(1);
 
-        self.schedules
-            .entry(trigger_tick)
-            .or_default()
-            .push(Scheduled {
-                priority,
-                sub_tick_order,
-                trigger_tick,
-                pos,
-                value,
-            });
+        let scheduled = Scheduled {
+            priority,
+            sub_tick_order,
+            trigger_tick,
+            pos,
+            value,
+        };
+        if trigger_tick <= self.current_tick {
+            // Due immediately (`ticks_after == 0`); runs on the next tick.
+            self.carry.push(scheduled);
+        } else if trigger_tick < self.current_tick.saturating_add(RING_SIZE as u64) {
+            self.ring[(trigger_tick % RING_SIZE as u64) as usize].push(scheduled);
+        } else {
+            self.far.entry(trigger_tick).or_default().push(scheduled);
+        }
     }
 
     pub fn has_scheduled_tick(&self, pos: BlockPos, value: &T) -> bool {
@@ -164,15 +194,17 @@ impl<T> Default for TickScheduler<T> {
     }
 }
 
-pub struct Schedules<T>(Vec<(BlockPos, T)>);
+pub struct Schedules<T> {
+    inner: alloc::vec::IntoIter<Scheduled<T>>,
+}
 
 impl<T> Schedules<T> {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.inner.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.inner.len()
     }
 }
 
@@ -180,9 +212,15 @@ impl<T> Iterator for Schedules<T> {
     type Item = (BlockPos, T);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.pop()
+        self.inner.next().map(|s| (s.pos, s.value))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
     }
 }
+
+impl<T> ExactSizeIterator for Schedules<T> {}
 
 #[cfg(test)]
 mod tests {
@@ -224,5 +262,50 @@ mod tests {
 
         let due: Vec<_> = scheduler.tick().collect();
         assert_eq!(due.as_slice(), &[(third, 3)]);
+    }
+
+    #[test]
+    fn zero_delay_ticks_run_on_the_next_tick() {
+        let mut scheduler = TickScheduler::new();
+        let pos = BlockPos::new(0, 0, 0);
+
+        scheduler.schedule(0, TickPriority::Normal, pos, 7);
+        assert!(scheduler.has_scheduled_tick(pos, &7));
+
+        let due: Vec<_> = scheduler.tick().collect();
+        assert_eq!(due.as_slice(), &[(pos, 7)]);
+        assert!(!scheduler.has_scheduled_tick(pos, &7));
+    }
+
+    #[test]
+    fn far_future_ticks_are_promoted_into_the_ring() {
+        let mut scheduler = TickScheduler::new();
+        let pos = BlockPos::new(0, 0, 0);
+        let delay = RING_SIZE + 2;
+
+        scheduler.schedule(delay, TickPriority::Normal, pos, 1);
+        for _ in 0..delay - 1 {
+            assert!(scheduler.tick().is_empty());
+        }
+
+        let due: Vec<_> = scheduler.tick().collect();
+        assert_eq!(due.as_slice(), &[(pos, 1)]);
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn sustained_overflow_drains_in_order() {
+        let mut scheduler = TickScheduler::new();
+        for i in 0..10i32 {
+            scheduler.schedule(1, TickPriority::Normal, BlockPos::new(i, 0, 0), i);
+        }
+
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.extend(scheduler.tick_limited(3));
+        }
+        let expected: Vec<_> = (0..10i32).map(|i| (BlockPos::new(i, 0, 0), i)).collect();
+        assert_eq!(got, expected);
+        assert!(scheduler.is_empty());
     }
 }
