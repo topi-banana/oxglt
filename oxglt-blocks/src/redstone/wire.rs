@@ -313,9 +313,8 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
             .cluster
             .get_block_state(below)
             .unwrap_or(BlockState::AIR);
-        // `canSurviveOn`: a sturdy top face (approximated by a redstone
-        // conductor) or a hopper. Hoppers arrive later.
-        args.cluster.is_redstone_conductor(below, state)
+        // `canSurviveOn`: a sturdy top face or a hopper. Hoppers arrive later.
+        args.cluster.is_face_sturdy(below, state, Direction::Up)
     }
 
     fn is_signal_source(&self, _state: BlockState) -> bool {
@@ -331,16 +330,20 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
         if power == 0 {
             return 0;
         }
-        // `direction` points from the receiver toward this wire. Vertical
-        // receivers (above/below) always get full power; horizontal receivers
-        // only when the matching connection is not NONE.
-        if args.direction.is_vertical() {
-            return power;
-        }
-        if wire.side(args.direction.opposite()) == RedstoneSide::None {
-            0
-        } else {
-            power
+        // `direction` points from the receiver toward this wire. The support
+        // below (direction UP) is weakly powered; the block above (direction
+        // DOWN) is not; horizontal receivers only when the matching connection
+        // is not NONE.
+        match args.direction {
+            Direction::Down => 0,
+            Direction::Up => power,
+            _ => {
+                if wire.side(args.direction.opposite()) == RedstoneSide::None {
+                    0
+                } else {
+                    power
+                }
+            }
         }
     }
 }

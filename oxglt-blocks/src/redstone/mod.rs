@@ -95,7 +95,7 @@ mod tests {
     use comparator::{ComparatorMode, comparator_output, comparator_powered, comparator_state};
     use observer::{observer_powered, observer_state};
     use oxglt_core::{
-        block::{Block, ConductorArgs},
+        block::{Block, ConductorArgs, FaceSturdyArgs},
         cluster::Cluster,
     };
     use oxglt_util::{direction::Direction, pos::BlockPos};
@@ -537,5 +537,72 @@ mod tests {
         c.tick();
         c.tick();
         assert!(observer_powered(c.get_block_state(pos(0, 2, 0)).unwrap()));
+    }
+
+    #[test]
+    fn wire_powers_support_but_not_block_above() {
+        let mut c = cluster();
+        // A torch feeds the wire at (0,1,0) to 15.
+        c.set_block(pos(-1, 0, 0), SOLID, 3);
+        c.set_block(pos(-1, 1, 0), torch_state(true), 3);
+        c.set_block(pos(0, 0, 0), SOLID, 3);
+        c.set_block(pos(0, 1, 0), DEFAULT_WIRE, 3);
+        // A solid block directly above the wire.
+        c.set_block(pos(0, 2, 0), SOLID, 3);
+        c.tick();
+        c.tick();
+
+        assert_eq!(wire_power(c.get_block_state(pos(0, 1, 0)).unwrap()), 15);
+        // Vanilla weakly powers the support the dust sits on...
+        assert_eq!(c.get_signal(pos(0, 0, 0), Direction::Up), 15);
+        // ...but never the block directly above the dust.
+        assert_eq!(c.get_signal(pos(0, 2, 0), Direction::Down), 0);
+    }
+
+    #[test]
+    fn components_survive_on_sturdy_non_conductor() {
+        // Glowstone/glass-like: a sturdy top face that does not conduct redstone.
+        struct SturdyNonConductor;
+        impl<const N: usize> Block<N> for SturdyNonConductor {
+            fn is_redstone_conductor(&self, _: ConductorArgs<'_, N>) -> bool {
+                false
+            }
+            fn is_face_sturdy(&self, args: FaceSturdyArgs<'_, N>) -> bool {
+                args.direction == Direction::Up
+            }
+        }
+        const STURDY: BlockState = BlockState::new(2001);
+
+        let mut palette = Palette::new();
+        register(&mut palette);
+        palette.register(SOLID, &SolidBlock);
+        palette.register(STURDY, &SturdyNonConductor);
+        let mut c: Cluster<'static, 24> = Cluster::new(palette);
+
+        c.set_block(pos(0, 0, 0), STURDY, 3);
+        c.set_block(pos(0, 1, 0), DEFAULT_WIRE, 3);
+        c.set_block(pos(2, 0, 0), STURDY, 3);
+        c.set_block(
+            pos(2, 1, 0),
+            repeater_state(Direction::North, 1, false, false),
+            3,
+        );
+        c.set_block(pos(4, 0, 0), STURDY, 3);
+        c.set_block(
+            pos(4, 1, 0),
+            comparator_state(Direction::North, ComparatorMode::Compare, false, 0),
+            3,
+        );
+
+        // Placing neighbors forces each component to re-check canSurvive.
+        c.set_block(pos(1, 1, 0), SOLID, 3);
+        c.set_block(pos(3, 1, 0), SOLID, 3);
+        c.set_block(pos(5, 1, 0), SOLID, 3);
+
+        assert!(wire::is_wire(c.get_block_state(pos(0, 1, 0)).unwrap()));
+        assert!(is_repeater(c.get_block_state(pos(2, 1, 0)).unwrap()));
+        assert!(comparator::is_comparator(
+            c.get_block_state(pos(4, 1, 0)).unwrap()
+        ));
     }
 }

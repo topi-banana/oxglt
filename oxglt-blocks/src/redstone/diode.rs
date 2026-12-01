@@ -180,12 +180,11 @@ pub fn should_prioritize<const N: usize>(
     is_diode(front_state) && diode_facing(front_state) != opposite
 }
 
-/// `DiodeBlock#canSurvive`: a sturdy top face below, approximated by a redstone
-/// conductor like the wire.
+/// `DiodeBlock#canSurvive`: a sturdy top face below.
 pub fn can_survive<const N: usize>(cluster: &Cluster<'_, N>, pos: BlockPos) -> bool {
     let below = pos.below();
     let state = cluster.get_block_state(below).unwrap_or(BlockState::AIR);
-    cluster.is_redstone_conductor(below, state)
+    cluster.is_face_sturdy(below, state, Direction::Up)
 }
 
 /// `DiodeBlock#checkTickOnNeighbor` (the default used by the repeater).

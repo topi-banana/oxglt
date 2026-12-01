@@ -8,8 +8,8 @@ use oxglt_util::{
 
 use crate::{
     block::{
-        ConductorArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
-        SignalArgs,
+        ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs,
+        OnScheduledTickArgs, SignalArgs,
     },
     chunk::Chunk,
     palette::Palette,
@@ -294,6 +294,18 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 cluster: self,
                 state: &state,
                 position: &pos,
+            })
+        })
+    }
+
+    /// `BlockState#isFaceSturdy` for the block at `pos`.
+    pub fn is_face_sturdy(&self, pos: BlockPos, state: BlockState, direction: Direction) -> bool {
+        self.palette.get(state).is_some_and(|block| {
+            block.is_face_sturdy(FaceSturdyArgs {
+                cluster: self,
+                state: &state,
+                position: &pos,
+                direction,
             })
         })
     }

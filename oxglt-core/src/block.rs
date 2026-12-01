@@ -49,6 +49,20 @@ pub trait Block<const N: usize> {
     fn is_redstone_conductor(&self, _args: ConductorArgs<'_, N>) -> bool {
         false
     }
+
+    /// `BlockBehaviour#isFaceSturdy`. Whether the queried face is a full, sturdy
+    /// face that can support blocks such as redstone dust. Placement support is
+    /// distinct from signal conduction: glowstone and glass have sturdy faces but
+    /// do not conduct redstone. There is no shape registry yet, so this defaults
+    /// to `is_redstone_conductor`; blocks with a sturdy face that are not
+    /// conductors override it.
+    fn is_face_sturdy(&self, args: FaceSturdyArgs<'_, N>) -> bool {
+        self.is_redstone_conductor(ConductorArgs {
+            cluster: args.cluster,
+            state: args.state,
+            position: args.position,
+        })
+    }
 }
 
 pub struct OnPlaceArgs<'a, 'block, const N: usize> {
@@ -93,6 +107,15 @@ pub struct ConductorArgs<'a, const N: usize> {
     pub cluster: &'a Cluster<'a, N>,
     pub state: &'a BlockState,
     pub position: &'a BlockPos,
+}
+
+pub struct FaceSturdyArgs<'a, const N: usize> {
+    pub cluster: &'a Cluster<'a, N>,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
+    /// The face being queried, from the block's own perspective (e.g. `Up` for
+    /// the top face a component would sit on).
+    pub direction: Direction,
 }
 
 pub struct SignalArgs<'a, const N: usize> {
