@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use oxglt_blocks::redstone::comparator::ComparatorMode;
 use oxglt_core::{block::CanSurviveArgs, cluster::Cluster};
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 use ratatui::layout::Rect;
 
-use crate::blocks::{BlockKind, SECTIONS, SOLID, WORLD_HEIGHT, palette, rotate_facing, short_name};
+use crate::blocks::{
+    BlockKind, SECTIONS, SOLID, WORLD_HEIGHT, palette, rotate_all, rotate_horizontal, short_name,
+};
 
 /// Half-width of the generated floor: 32x32 solid blocks at y=0.
 const FLOOR_HALF: i32 = 16;
@@ -114,7 +117,13 @@ pub struct App {
     pub cursor: BlockPos,
     pub view: View,
     pub selected: BlockKind,
-    pub wall_facing: Direction,
+    /// FACING used for the next directional placement (wall torch, repeater,
+    /// comparator, observer).
+    pub facing: Direction,
+    /// DELAY (1..=4) used for the next repeater placement.
+    pub repeater_delay: u8,
+    /// MODE used for the next comparator placement.
+    pub comparator_mode: ComparatorMode,
     pub playing: bool,
     pub tps: u32,
     pub help: bool,
@@ -140,7 +149,9 @@ impl App {
                 origin_row: 0,
             },
             selected: BlockKind::Wire,
-            wall_facing: Direction::North,
+            facing: Direction::North,
+            repeater_delay: 1,
+            comparator_mode: ComparatorMode::Compare,
             playing: config.play,
             tps: config.tps.clamp(MIN_TPS, MAX_TPS),
             help: false,
@@ -296,7 +307,9 @@ impl App {
     /// Places the selected block at the cursor with `Level#setBlock` semantics.
     pub fn place(&mut self) {
         let pos = self.cursor;
-        let state = self.selected.state(self.wall_facing);
+        let state = self
+            .selected
+            .state(self.facing, self.repeater_delay, self.comparator_mode);
         if pos.y() < 0 || pos.y() >= WORLD_HEIGHT {
             self.log("cannot place outside the world");
             return;
@@ -397,6 +410,15 @@ impl App {
 
     // -- selection ----------------------------------------------------------
 
+    /// Selects a block, normalizing a vertical facing to north when the block
+    /// can only face horizontally so the inspector matches the placed state.
+    fn select(&mut self, kind: BlockKind) {
+        self.selected = kind;
+        if kind.horizontal_only() && self.facing.is_vertical() {
+            self.facing = Direction::North;
+        }
+    }
+
     fn cycle_selection(&mut self, forward: bool) {
         let index = BlockKind::ALL
             .iter()
@@ -407,12 +429,37 @@ impl App {
         } else {
             (index + BlockKind::ALL.len() - 1) % BlockKind::ALL.len()
         };
-        self.selected = BlockKind::ALL[next];
+        self.select(BlockKind::ALL[next]);
     }
 
-    fn rotate_wall_torch(&mut self) {
-        self.wall_facing = rotate_facing(self.wall_facing);
-        self.selected = BlockKind::WallTorch;
+    /// Rotates the placement facing. The observer cycles all six directions;
+    /// the other directional blocks rotate clockwise in the horizontal plane.
+    /// With a non-directional block selected, `r` picks the wall torch first,
+    /// preserving the original behavior.
+    fn rotate_facing(&mut self) {
+        if self.selected == BlockKind::Observer {
+            self.facing = rotate_all(self.facing);
+        } else {
+            if !self.selected.is_directional() {
+                self.select(BlockKind::WallTorch);
+            }
+            self.facing = rotate_horizontal(self.facing);
+        }
+    }
+
+    /// Cycles the repeater placement delay 1 -> 2 -> 3 -> 4 -> 1.
+    fn cycle_repeater_delay(&mut self) {
+        self.repeater_delay = self.repeater_delay % 4 + 1;
+        self.select(BlockKind::Repeater);
+    }
+
+    /// Toggles the comparator placement mode between compare and subtract.
+    fn toggle_comparator_mode(&mut self) {
+        self.comparator_mode = match self.comparator_mode {
+            ComparatorMode::Compare => ComparatorMode::Subtract,
+            ComparatorMode::Subtract => ComparatorMode::Compare,
+        };
+        self.select(BlockKind::Comparator);
     }
 
     // -- input --------------------------------------------------------------
@@ -465,12 +512,14 @@ impl App {
             KeyCode::Char('p') => self.toggle_play(),
             KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_speed(1),
             KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_speed(-1),
-            KeyCode::Char('r') => self.rotate_wall_torch(),
+            KeyCode::Char('r') => self.rotate_facing(),
+            KeyCode::Char('d') => self.cycle_repeater_delay(),
+            KeyCode::Char('m') => self.toggle_comparator_mode(),
             KeyCode::Char('R') => self.reset(),
             KeyCode::Tab => self.cycle_selection(true),
             KeyCode::BackTab => self.cycle_selection(false),
-            KeyCode::Char(c @ '1'..='4') => {
-                self.selected = BlockKind::from_key(c).expect("digit in range");
+            KeyCode::Char(c @ '1'..='7') => {
+                self.select(BlockKind::from_key(c).expect("digit in range"));
             }
             _ => {}
         }
@@ -727,11 +776,162 @@ mod tests {
         let mut app = app();
         app.handle_key(key(KeyCode::Char('r')));
         assert_eq!(app.selected, BlockKind::WallTorch);
-        assert_eq!(app.wall_facing, Direction::East);
+        assert_eq!(app.facing, Direction::East);
         app.handle_key(key(KeyCode::Char('r')));
         app.handle_key(key(KeyCode::Char('r')));
         app.handle_key(key(KeyCode::Char('r')));
-        assert_eq!(app.wall_facing, Direction::North);
+        assert_eq!(app.facing, Direction::North);
+    }
+
+    #[test]
+    fn repeater_selection_delay_and_placement() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('5')));
+        assert_eq!(app.selected, BlockKind::Repeater);
+        assert_eq!(app.repeater_delay, 1);
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.repeater_delay, 3);
+        // Facing west: input from the west, output to the east.
+        app.facing = Direction::West;
+        app.cursor = BlockPos::new(1, 1, 0);
+        app.place();
+        let state = state_at(&app, 1, 1, 0);
+        assert!(oxglt_blocks::redstone::repeater::is_repeater(state));
+        assert_eq!(oxglt_blocks::redstone::repeater::repeater_delay(state), 3);
+        assert_eq!(
+            oxglt_blocks::redstone::repeater::repeater_facing(state),
+            Direction::West
+        );
+    }
+
+    #[test]
+    fn repeater_delay_wraps_at_four() {
+        let mut app = app();
+        app.select(BlockKind::Repeater);
+        for expected in [2, 3, 4, 1, 2] {
+            app.handle_key(key(KeyCode::Char('d')));
+            assert_eq!(app.repeater_delay, expected);
+        }
+    }
+
+    #[test]
+    fn comparator_mode_toggles_and_places() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('6')));
+        assert_eq!(app.selected, BlockKind::Comparator);
+        assert_eq!(app.comparator_mode, ComparatorMode::Compare);
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.comparator_mode, ComparatorMode::Subtract);
+        app.facing = Direction::West;
+        app.cursor = BlockPos::new(1, 1, 0);
+        app.place();
+        let state = state_at(&app, 1, 1, 0);
+        assert!(oxglt_blocks::redstone::comparator::is_comparator(state));
+        assert_eq!(
+            oxglt_blocks::redstone::comparator::comparator_mode(state),
+            ComparatorMode::Subtract
+        );
+    }
+
+    #[test]
+    fn observer_faces_all_six_directions() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('7')));
+        assert_eq!(app.selected, BlockKind::Observer);
+        // Starting north, cycle through all six directions and back to north.
+        let mut seen = vec![app.facing];
+        for _ in 0..6 {
+            app.handle_key(key(KeyCode::Char('r')));
+            seen.push(app.facing);
+        }
+        assert_eq!(seen.first(), seen.last());
+        for direction in Direction::ALL {
+            assert!(seen.contains(&direction), "missing {direction:?}");
+        }
+    }
+
+    #[test]
+    fn observer_places_facing_down() {
+        let mut app = app();
+        app.select(BlockKind::Observer);
+        app.facing = Direction::Down;
+        app.cursor = BlockPos::new(0, 2, 0);
+        app.place();
+        let state = state_at(&app, 0, 2, 0);
+        assert!(oxglt_blocks::redstone::observer::is_observer(state));
+        assert_eq!(
+            oxglt_blocks::redstone::observer::observer_facing(state),
+            Direction::Down
+        );
+    }
+
+    #[test]
+    fn horizontal_only_selection_normalizes_vertical_facing() {
+        let mut app = app();
+        app.select(BlockKind::Observer);
+        app.facing = Direction::Down;
+        app.select(BlockKind::Repeater);
+        assert_eq!(app.facing, Direction::North);
+        // The observer keeps a vertical facing.
+        app.facing = Direction::Up;
+        app.select(BlockKind::Observer);
+        assert_eq!(app.facing, Direction::Up);
+    }
+
+    #[test]
+    fn repeater_delays_signal_end_to_end() {
+        let mut app = app();
+        // Torch feeds a delay-2 repeater; the output wire sits to the east.
+        app.selected = BlockKind::Torch;
+        app.cursor = BlockPos::new(0, 1, 0);
+        app.place();
+        app.select(BlockKind::Repeater);
+        app.repeater_delay = 2;
+        app.facing = Direction::West;
+        app.cursor = BlockPos::new(1, 1, 0);
+        app.place();
+        app.selected = BlockKind::Wire;
+        app.cursor = BlockPos::new(2, 1, 0);
+        app.place();
+
+        // Not yet powered before the delay elapses.
+        assert_eq!(
+            oxglt_blocks::redstone::wire::wire_power(state_at(&app, 2, 1, 0)),
+            0
+        );
+        app.settle();
+        assert_eq!(
+            oxglt_blocks::redstone::wire::wire_power(state_at(&app, 2, 1, 0)),
+            15
+        );
+    }
+
+    #[test]
+    fn observer_pulses_on_watched_change_end_to_end() {
+        let mut app = app();
+        // Observer at (1,1,0) watches west; output wire to the east.
+        app.select(BlockKind::Observer);
+        app.facing = Direction::West;
+        app.cursor = BlockPos::new(1, 1, 0);
+        app.place();
+        app.selected = BlockKind::Wire;
+        app.cursor = BlockPos::new(2, 1, 0);
+        app.place();
+        // Changing the watched block triggers a pulse.
+        app.selected = BlockKind::Torch;
+        app.cursor = BlockPos::new(0, 1, 0);
+        app.place();
+        app.tick(2);
+        assert_eq!(
+            oxglt_blocks::redstone::wire::wire_power(state_at(&app, 2, 1, 0)),
+            15
+        );
+        app.tick(2);
+        assert_eq!(
+            oxglt_blocks::redstone::wire::wire_power(state_at(&app, 2, 1, 0)),
+            0
+        );
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 use oxglt_blocks::redstone::{
     RedstoneSide,
+    comparator::{
+        ComparatorMode, comparator_facing, comparator_mode, comparator_powered, is_comparator,
+    },
+    observer::{is_observer, observer_facing, observer_powered},
+    repeater::{is_repeater, repeater_facing, repeater_powered},
     torch::{is_torch, torch_lit},
     wall_torch::{is_wall_torch, wall_torch_facing, wall_torch_lit},
     wire::{WireState, is_wire, wire_power},
@@ -18,7 +23,7 @@ use ratatui::{
 
 use crate::app::{App, ViewMode, fmt_pos};
 use crate::blocks::{
-    BlockKind, SOLID, WORLD_HEIGHT, block_name, describe_state, direction_name, yes_no,
+    BlockKind, SOLID, WORLD_HEIGHT, block_name, describe_state, direction_name, mode_name, yes_no,
 };
 
 /// Sidebar width in columns.
@@ -122,6 +127,25 @@ fn cell_glyph(state: BlockState) -> (char, Color) {
             torch_color(wall_torch_lit(state)),
         );
     }
+    if is_repeater(state) {
+        return (
+            output_arrow(repeater_facing(state)),
+            repeater_color(repeater_powered(state)),
+        );
+    }
+    if is_comparator(state) {
+        return (
+            outline_arrow(comparator_facing(state).opposite()),
+            comparator_color(comparator_powered(state), comparator_mode(state)),
+        );
+    }
+    if is_observer(state) {
+        let powered = observer_powered(state);
+        return (
+            observer_glyph(observer_facing(state), powered),
+            observer_color(powered),
+        );
+    }
     ('?', Color::Magenta)
 }
 
@@ -130,6 +154,33 @@ fn torch_color(lit: bool) -> Color {
         Color::Rgb(255, 208, 80)
     } else {
         Color::Rgb(112, 82, 52)
+    }
+}
+
+fn repeater_color(powered: bool) -> Color {
+    if powered {
+        Color::Rgb(255, 80, 70)
+    } else {
+        Color::Rgb(122, 56, 48)
+    }
+}
+
+/// Compare mode glows amber like the repeater family; subtract mode is tinted
+/// violet so the two modes read apart at a glance.
+fn comparator_color(powered: bool, mode: ComparatorMode) -> Color {
+    match (powered, mode) {
+        (true, ComparatorMode::Compare) => Color::Rgb(255, 150, 60),
+        (true, ComparatorMode::Subtract) => Color::Rgb(196, 120, 255),
+        (false, ComparatorMode::Compare) => Color::Rgb(122, 86, 48),
+        (false, ComparatorMode::Subtract) => Color::Rgb(88, 62, 122),
+    }
+}
+
+fn observer_color(powered: bool) -> Color {
+    if powered {
+        Color::Rgb(96, 235, 150)
+    } else {
+        Color::Rgb(58, 112, 82)
     }
 }
 
@@ -166,6 +217,49 @@ const fn facing_arrow(facing: Direction) -> char {
         Direction::West => '◄',
         Direction::East => '►',
         _ => '†',
+    }
+}
+
+/// Arrow along a diode's or observer's signal flow: the output sits opposite
+/// FACING, so the glyph points away from the input/watched side.
+const fn output_arrow(facing: Direction) -> char {
+    facing_arrow(facing.opposite())
+}
+
+/// Hollow arrows distinguish the comparator from the solid-arrow repeater.
+const fn outline_arrow(direction: Direction) -> char {
+    match direction {
+        Direction::North => '△',
+        Direction::South => '▽',
+        Direction::West => '◁',
+        Direction::East => '▷',
+        _ => '◇',
+    }
+}
+
+/// Double arrows distinguish the observer from the solid-arrow repeater and the
+/// hollow-arrow comparator. Signal flows opposite FACING; a vertical facing
+/// (which the plane cannot draw as an arrow) shows a circle instead.
+const fn observer_glyph(facing: Direction, powered: bool) -> char {
+    match facing.opposite() {
+        Direction::North => '⇑',
+        Direction::South => '⇓',
+        Direction::West => '⇐',
+        Direction::East => '⇒',
+        _ => {
+            if powered {
+                '◉'
+            } else {
+                '○'
+            }
+        }
+    }
+}
+
+const fn mode_char(mode: ComparatorMode) -> char {
+    match mode {
+        ComparatorMode::Compare => 'c',
+        ComparatorMode::Subtract => 's',
     }
 }
 
@@ -228,8 +322,14 @@ fn inspector_widget(app: &App) -> Paragraph<'static> {
         header("Selection"),
         kv("block", app.selected.name().to_string()),
     ]);
-    if app.selected == BlockKind::WallTorch {
-        lines.push(kv("facing", direction_name(app.wall_facing).to_string()));
+    if app.selected.is_directional() {
+        lines.push(kv("facing", direction_name(app.facing).to_string()));
+    }
+    if app.selected == BlockKind::Repeater {
+        lines.push(kv("delay", app.repeater_delay.to_string()));
+    }
+    if app.selected == BlockKind::Comparator {
+        lines.push(kv("mode", mode_name(app.comparator_mode).to_string()));
     }
     Paragraph::new(lines).block(Block::bordered().title(" Inspector "))
 }
@@ -254,13 +354,25 @@ fn status_widget(app: &App) -> Paragraph<'static> {
     for kind in BlockKind::ALL {
         let selected = kind == app.selected;
         let mut label = format!(" {} {} ", kind.key(), kind.name());
-        if selected && kind == BlockKind::WallTorch {
-            label = format!(
-                " {} {}{} ",
-                kind.key(),
-                kind.name(),
-                facing_arrow(app.wall_facing)
-            );
+        if selected {
+            // The active directional block shows its facing arrow, plus the
+            // repeater delay digit or the comparator mode letter.
+            let suffix = match kind {
+                BlockKind::WallTorch => facing_arrow(app.facing).to_string(),
+                BlockKind::Repeater => {
+                    format!("{}{}", output_arrow(app.facing), app.repeater_delay)
+                }
+                BlockKind::Comparator => {
+                    format!(
+                        "{}{}",
+                        output_arrow(app.facing),
+                        mode_char(app.comparator_mode)
+                    )
+                }
+                BlockKind::Observer => observer_glyph(app.facing, false).to_string(),
+                _ => String::new(),
+            };
+            label = format!(" {} {}{} ", kind.key(), kind.name(), suffix);
         }
         let style = if selected {
             Style::new()
@@ -304,7 +416,7 @@ fn status_widget(app: &App) -> Paragraph<'static> {
 fn hints_widget() -> Paragraph<'static> {
     Paragraph::new(
         Line::raw(
-            " enter place · x remove · t tick · T +20 · f settle · p play · v view · [ ] layer · ? help · q quit",
+            " enter place · x remove · r rotate · d delay · m mode · t tick · f settle · p play · ? help · q quit",
         )
         .dim(),
     )
@@ -315,7 +427,7 @@ fn hints_widget() -> Paragraph<'static> {
 fn render_help(frame: &mut Frame) {
     let area = frame.area();
     let width = 58.min(area.width);
-    let height = 27.min(area.height);
+    let height = 34.min(area.height);
     let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
     frame.render_widget(Clear, popup);
 
@@ -327,8 +439,12 @@ fn render_help(frame: &mut Frame) {
         Line::raw("  Home              jump to x=0, z=0"),
         Line::raw("  mouse             click moves cursor, wheel changes layer"),
         header("Blocks"),
-        Line::raw("  1-4 / Tab         select solid, wire, torch, wall torch"),
-        Line::raw("  r                 rotate wall torch facing"),
+        Line::raw("  1-7 / Tab         select block"),
+        Line::raw("  1 solid · 2 wire · 3 torch · 4 wall torch"),
+        Line::raw("  5 repeater · 6 comparator · 7 observer"),
+        Line::raw("  r                 rotate facing (observer: all 6)"),
+        Line::raw("  d                 repeater delay (1-4)"),
+        Line::raw("  m                 comparator mode (compare/subtract)"),
         Line::raw("  enter / space     place selected block"),
         Line::raw("  x / del           remove block (right-click works too)"),
         header("Simulation"),
@@ -345,6 +461,9 @@ fn render_help(frame: &mut Frame) {
         Line::raw("  Underlined cells tick this game tick. Wire color and"),
         Line::raw("  box glyphs show power and connections; † torch, ▲▼◄►"),
         Line::raw("  wall torch (arrow = facing), █ solid, · air, ░ void."),
+        Line::raw("  Repeater ▲▼◄►, comparator △▽◁▷, observer ⇑⇓⇐⇒ point"),
+        Line::raw("  along signal flow (opposite FACING); bright = powered."),
+        Line::raw("  Comparator violet = subtract. Observer up/down: ◉ / ○."),
     ];
     frame.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" Help — ? or Esc to close ")),
@@ -429,6 +548,20 @@ mod tests {
     }
 
     #[test]
+    fn directional_glyphs_match_facing() {
+        // Diode and observer arrows point along signal flow (opposite FACING).
+        assert_eq!(output_arrow(Direction::West), '►');
+        assert_eq!(output_arrow(Direction::North), '▼');
+        assert_eq!(outline_arrow(Direction::East), '▷');
+        assert_eq!(outline_arrow(Direction::North), '△');
+        // The observer uses double arrows; vertical facings show a circle.
+        assert_eq!(observer_glyph(Direction::West, false), '⇒');
+        assert_eq!(observer_glyph(Direction::East, true), '⇐');
+        assert_eq!(observer_glyph(Direction::Down, false), '○');
+        assert_eq!(observer_glyph(Direction::Up, true), '◉');
+    }
+
+    #[test]
     fn tiny_terminal_does_not_panic() {
         let mut app = App::new(Config::default());
         for (width, height) in [(10, 4), (30, 8), (60, 12)] {
@@ -436,5 +569,67 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         }
+    }
+
+    #[test]
+    fn draws_repeater_comparator_observer() {
+        let mut app = App::new(Config::default());
+        // Repeater facing west -> solid output arrow pointing east.
+        app.selected = BlockKind::Repeater;
+        app.facing = Direction::West;
+        app.cursor = BlockPos::new(1, 1, 0);
+        app.place();
+        // Comparator facing west -> hollow output arrow pointing east.
+        app.selected = BlockKind::Comparator;
+        app.facing = Direction::West;
+        app.cursor = BlockPos::new(2, 1, 0);
+        app.place();
+        // Observer facing down -> circle glyph (vertical facing).
+        app.selected = BlockKind::Observer;
+        app.facing = Direction::Down;
+        app.cursor = BlockPos::new(3, 1, 0);
+        app.place();
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains('►'), "repeater output arrow");
+        assert!(text.contains('▷'), "comparator hollow arrow");
+        assert!(text.contains('○'), "observer vertical glyph");
+        // The cursor rests on the observer; the inspector describes it.
+        assert!(text.contains("Observer"));
+        assert!(text.contains("facing: down"));
+    }
+
+    #[test]
+    fn inspector_selection_shows_delay_and_mode() {
+        let mut app = App::new(Config::default());
+        app.selected = BlockKind::Repeater;
+        app.repeater_delay = 3;
+        let backend = TestBackend::new(100, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("delay: 3"));
+
+        app.selected = BlockKind::Comparator;
+        app.comparator_mode = ComparatorMode::Subtract;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("mode: subtract"));
+    }
+
+    #[test]
+    fn help_lists_new_blocks() {
+        let mut app = App::new(Config::default());
+        app.help = true;
+        let backend = TestBackend::new(100, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("5 repeater"));
+        assert!(text.contains("6 comparator"));
+        assert!(text.contains("7 observer"));
+        assert!(text.contains("repeater delay"));
+        assert!(text.contains("comparator mode"));
     }
 }
