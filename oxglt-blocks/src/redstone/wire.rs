@@ -8,7 +8,7 @@ use oxglt_core::{
 };
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
-use super::{RedstoneSide, WIRE_BASE, WIRE_COUNT};
+use super::{RedstoneSide, WIRE_BASE, WIRE_COUNT, repeater};
 
 /// The singleton wire block. `shouldSignal` mirrors the mutable field on
 /// vanilla's `RedStoneWireBlock` instance; it is cleared while measuring the
@@ -187,17 +187,27 @@ impl RedstoneWireBlock {
             {
                 return RedstoneSide::Up;
             }
-            if self.can_connect_to(cluster, neighbor_state) {
+            if self.can_connect_to(cluster, neighbor_state, direction) {
                 return RedstoneSide::Side;
             }
         }
         RedstoneSide::None
     }
 
-    /// `canConnectTo`. Repeater/observer special cases arrive with those blocks.
-    fn can_connect_to<const N: usize>(&self, cluster: &Cluster<'_, N>, state: BlockState) -> bool {
+    /// `canConnectTo`. `direction` points from the wire toward the neighbor.
+    /// The observer special case arrives with that block.
+    fn can_connect_to<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+        state: BlockState,
+        direction: Direction,
+    ) -> bool {
         if is_wire(state) {
             return true;
+        }
+        if repeater::is_repeater(state) {
+            let facing = repeater::repeater_facing(state);
+            return facing == direction || facing.opposite() == direction;
         }
         cluster
             .palette()

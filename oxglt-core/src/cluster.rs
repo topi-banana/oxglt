@@ -186,6 +186,31 @@ impl<'block, const N: usize> Cluster<'block, N> {
         self.add_and_run_neighbor_update(NeighborUpdate::Neighbors { pos, source });
     }
 
+    /// `Level#neighborChanged`: notifies the single block at `pos` that the
+    /// block at `from_pos` changed.
+    pub fn neighbor_changed_at(&mut self, pos: BlockPos, source: BlockState, from_pos: BlockPos) {
+        self.add_and_run_neighbor_update(NeighborUpdate::Changed {
+            pos,
+            source,
+            from_pos,
+        });
+    }
+
+    /// `Level#updateNeighborsAtExceptFromFacing`: notifies every neighbor of
+    /// `pos` except the one toward `skip_facing`.
+    pub fn update_neighbors_at_except_from_facing(
+        &mut self,
+        pos: BlockPos,
+        source: BlockState,
+        skip_facing: Direction,
+    ) {
+        for direction in Direction::ALL {
+            if direction != skip_facing {
+                self.neighbor_changed_at(pos.relative(direction), source, pos);
+            }
+        }
+    }
+
     /// `CollectingNeighborUpdater#addAndRun`: queue reentrant updates, otherwise
     /// drain the queue. Updates are processed iteratively (LIFO) so deep
     /// redstone feedback does not overflow the call stack, and each carries its

@@ -1,10 +1,12 @@
-//! Redstone components: dust (wire), torches and wall torches.
+//! Redstone components: dust (wire), torches, wall torches and repeaters.
 //!
 //! Block state ids are assigned by this crate because there is no block-state
 //! registry yet. Each block owns a contiguous range; the layout within a range
 //! mirrors vanilla's `StateDefinition` ordering (the last property varies
 //! fastest). `AIR` is id 0 and is left untouched.
 
+pub mod diode;
+pub mod repeater;
 pub mod torch;
 pub mod wall_torch;
 pub mod wire;
@@ -12,6 +14,7 @@ pub mod wire;
 use oxglt_core::palette::Palette;
 use oxglt_util::blockstate::BlockState;
 
+pub use repeater::{REPEATER, RepeaterBlock};
 pub use torch::{REDSTONE_TORCH, RedstoneTorchBlock};
 pub use wall_torch::{WALL_REDSTONE_TORCH, WallRedstoneTorchBlock};
 pub use wire::{REDSTONE_WIRE, RedstoneWireBlock};
@@ -48,6 +51,9 @@ pub const TORCH_COUNT: u16 = 2;
 // Wall torch: FACING (4 horizontal) then LIT (2 values).
 pub const WALL_TORCH_BASE: u16 = TORCH_BASE + TORCH_COUNT;
 pub const WALL_TORCH_COUNT: u16 = 4 * 2; // 8
+// Repeater: FACING (4 horizontal), DELAY (4), LOCKED (2) then POWERED (2).
+pub const REPEATER_BASE: u16 = WALL_TORCH_BASE + WALL_TORCH_COUNT;
+pub const REPEATER_COUNT: u16 = 4 * 4 * 2 * 2; // 64
 
 /// Registers all redstone block states.
 pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
@@ -60,6 +66,9 @@ pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
     for i in 0..WALL_TORCH_COUNT {
         palette.register(BlockState::new(WALL_TORCH_BASE + i), &WALL_REDSTONE_TORCH);
     }
+    for i in 0..REPEATER_COUNT {
+        palette.register(BlockState::new(REPEATER_BASE + i), &REPEATER);
+    }
 }
 
 #[cfg(test)]
@@ -70,6 +79,7 @@ mod tests {
         cluster::Cluster,
     };
     use oxglt_util::{direction::Direction, pos::BlockPos};
+    use repeater::{is_repeater, repeater_locked, repeater_powered, repeater_state};
     use torch::{torch_lit, torch_state};
     use wire::{WireState, wire_power};
 
@@ -203,5 +213,101 @@ mod tests {
         // even though the attachment is no longer powered.
         assert!(!torch_lit(c.get_block_state(pos(0, 1, 0)).unwrap()));
         assert!(c.is_torch_toggled_too_frequently(pos(0, 1, 0), false));
+    }
+
+    #[test]
+    fn repeater_delays_then_outputs_full_strength() {
+        let mut c = cluster();
+        for x in 0..3 {
+            c.set_block(pos(x, 0, 0), SOLID, 3);
+        }
+        // Torch feeds the repeater input (west); the output wire sits east.
+        c.set_block(pos(0, 1, 0), torch_state(true), 3);
+        c.set_block(
+            pos(1, 1, 0),
+            repeater_state(Direction::West, 1, false, false),
+            3,
+        );
+        c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3);
+
+        assert!(!repeater_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+        assert_eq!(power_at(&c, 2), 0);
+
+        c.tick();
+        c.tick();
+        assert!(repeater_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+        assert_eq!(power_at(&c, 2), 15);
+    }
+
+    #[test]
+    fn repeater_turns_off_when_input_removed() {
+        let mut c = cluster();
+        for x in 0..3 {
+            c.set_block(pos(x, 0, 0), SOLID, 3);
+        }
+        c.set_block(pos(0, 1, 0), torch_state(true), 3);
+        c.set_block(
+            pos(1, 1, 0),
+            repeater_state(Direction::West, 1, false, false),
+            3,
+        );
+        c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3);
+        c.tick();
+        c.tick();
+        assert!(repeater_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+
+        c.set_block(pos(0, 1, 0), BlockState::AIR, 3);
+        c.tick();
+        c.tick();
+        c.tick();
+        assert!(!repeater_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+        assert_eq!(power_at(&c, 2), 0);
+    }
+
+    #[test]
+    fn repeater_locks_and_holds_state_against_side_repeater() {
+        let mut c = cluster();
+        for p in [pos(0, 0, 0), pos(1, 0, 0), pos(1, 0, 1), pos(1, 0, 2)] {
+            c.set_block(p, SOLID, 3);
+        }
+        // B faces south so its output points north into A's side; power it first.
+        c.set_block(pos(1, 1, 2), torch_state(true), 3);
+        c.set_block(
+            pos(1, 1, 1),
+            repeater_state(Direction::South, 1, false, false),
+            3,
+        );
+        for _ in 0..4 {
+            c.tick();
+        }
+        assert!(repeater_powered(c.get_block_state(pos(1, 1, 1)).unwrap()));
+
+        // A has a live input but is locked by B, so it must stay off.
+        c.set_block(pos(0, 1, 0), torch_state(true), 3);
+        c.set_block(
+            pos(1, 1, 0),
+            repeater_state(Direction::West, 1, false, false),
+            3,
+        );
+        for _ in 0..4 {
+            c.tick();
+        }
+        assert!(repeater_locked(c.get_block_state(pos(1, 1, 0)).unwrap()));
+        assert!(!repeater_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+    }
+
+    #[test]
+    fn repeater_breaks_when_support_removed() {
+        let mut c = cluster();
+        c.set_block(pos(0, 0, 0), SOLID, 3);
+        c.set_block(
+            pos(0, 1, 0),
+            repeater_state(Direction::North, 1, false, false),
+            3,
+        );
+        assert!(is_repeater(c.get_block_state(pos(0, 1, 0)).unwrap()));
+
+        c.set_block(pos(0, 0, 0), BlockState::AIR, 3);
+        assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
     }
 }
