@@ -1,4 +1,5 @@
 use super::chunk::ChunkPos;
+use crate::direction::Direction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockPos {
@@ -30,5 +31,19 @@ impl BlockPos {
 
     pub const fn chunk_pos(&self) -> ChunkPos {
         ChunkPos::new(self.x >> 4, self.z >> 4)
+    }
+
+    /// `BlockPos.relative(Direction)`.
+    pub const fn relative(&self, direction: Direction) -> Self {
+        let (dx, dy, dz) = direction.normal();
+        Self::new(self.x + dx, self.y + dy, self.z + dz)
+    }
+
+    pub const fn above(&self) -> Self {
+        Self::new(self.x, self.y + 1, self.z)
+    }
+
+    pub const fn below(&self) -> Self {
+        Self::new(self.x, self.y - 1, self.z)
     }
 }

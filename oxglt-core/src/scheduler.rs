@@ -1,8 +1,4 @@
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 
 use oxglt_util::pos::BlockPos;
 
@@ -51,8 +47,9 @@ pub struct TickScheduler<T> {
     /// current tick), processed before the ring on the next tick.
     carry: Vec<Scheduled<T>>,
     /// Mirrors `LevelChunkTicks#ticksPerPosition`: a block/fluid type can only
-    /// have one pending tick per position.
-    scheduled: BTreeSet<(BlockPos, T)>,
+    /// have one pending tick per position. Maps to the trigger tick so
+    /// `will_tick_this_tick` can tell whether a tick is due this tick.
+    scheduled: BTreeMap<(BlockPos, T), u64>,
 }
 
 impl<T> TickScheduler<T> {
@@ -66,7 +63,7 @@ impl<T> TickScheduler<T> {
                 .into_boxed_slice(),
             far: BTreeMap::new(),
             carry: Vec::new(),
-            scheduled: BTreeSet::new(),
+            scheduled: BTreeMap::new(),
         }
     }
 
@@ -156,13 +153,17 @@ impl<T: Ord + Clone> TickScheduler<T> {
         pos: BlockPos,
         value: T,
     ) {
-        if !self.scheduled.insert((pos, value.clone())) {
-            return;
-        }
-
         let trigger_tick = self
             .current_tick
             .saturating_add(u64::try_from(ticks_after).unwrap_or(u64::MAX));
+        if self
+            .scheduled
+            .insert((pos, value.clone()), trigger_tick)
+            .is_some()
+        {
+            return;
+        }
+
         let sub_tick_order = self.next_sub_tick_order;
         self.next_sub_tick_order = self.next_sub_tick_order.wrapping_add(1);
 
@@ -184,7 +185,15 @@ impl<T: Ord + Clone> TickScheduler<T> {
     }
 
     pub fn has_scheduled_tick(&self, pos: BlockPos, value: &T) -> bool {
-        self.scheduled.contains(&(pos, value.clone()))
+        self.scheduled.contains_key(&(pos, value.clone()))
+    }
+
+    /// `LevelTicks#willTickThisTick`: whether a tick for `value` at `pos` is
+    /// due to run on the current tick.
+    pub fn will_tick_this_tick(&self, pos: BlockPos, value: &T) -> bool {
+        self.scheduled
+            .get(&(pos, value.clone()))
+            .is_some_and(|&trigger_tick| trigger_tick <= self.current_tick)
     }
 }
 

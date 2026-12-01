@@ -1,11 +1,15 @@
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 use oxglt_util::{
     blockstate::BlockState,
+    direction::Direction,
     pos::{BlockPos, ChunkPos},
 };
 
 use crate::{
-    block::OnScheduledTickArgs,
+    block::{
+        ConductorArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
+        SignalArgs,
+    },
     chunk::Chunk,
     palette::Palette,
     scheduler::{TickPriority, TickScheduler},
@@ -15,10 +19,48 @@ use crate::{
 /// `LevelTicks#tick` calls.
 const MAX_SCHEDULED_TICKS_PER_TICK: usize = 65_536;
 
+/// `NeighborUpdater#MAX_UPDATE_DEPTH`: neighbor updates deeper than this are
+/// dropped to bound redstone feedback loops.
+const MAX_NEIGHBOR_UPDATE_DEPTH: usize = 512;
+
+/// `RedstoneTorchBlock#RECENT_TOGGLE_TIMER` / `MAX_RECENT_TOGGLES`.
+const RECENT_TOGGLE_TIMER: u64 = 60;
+const MAX_RECENT_TOGGLES: usize = 8;
+
+/// `RedstoneTorchBlock.Toggle`: a torch position and the game time it toggled.
+struct TorchToggle {
+    pos: BlockPos,
+    when: u64,
+}
+
+/// A queued neighbor update, mirroring `CollectingNeighborUpdater.NeighborUpdate`.
+enum NeighborUpdate {
+    Neighbors {
+        pos: BlockPos,
+        source: BlockState,
+    },
+    Changed {
+        pos: BlockPos,
+        source: BlockState,
+        from_pos: BlockPos,
+    },
+}
+
 pub struct Cluster<'block, const N: usize> {
     palette: Palette<'block, N>,
     chunks: BTreeMap<ChunkPos, Chunk<N>>,
     block_ticks: TickScheduler<BlockState>,
+    /// `ServerLevelData#getGameTime`, advanced once per tick.
+    game_time: u64,
+    /// Current depth of the neighbor-update recursion (`NeighborUpdater`).
+    neighbor_depth: usize,
+    /// Whether neighbor updates are already being drained. Reentrant updates
+    /// queue here instead of recursing, like `CollectingNeighborUpdater`.
+    neighbor_running: bool,
+    neighbor_pending: Vec<(NeighborUpdate, usize)>,
+    /// `RedstoneTorchBlock#RECENT_TOGGLES`, keyed per level in vanilla; a
+    /// `Cluster` is a single level so it lives here.
+    recent_torch_toggles: Vec<TorchToggle>,
     // TODO:
     // fluid_ticks: TickScheduler<..>,
     // block_entities: ..
@@ -30,6 +72,11 @@ impl<'block, const N: usize> Cluster<'block, N> {
             palette,
             chunks: BTreeMap::new(),
             block_ticks: TickScheduler::new(),
+            game_time: 0,
+            neighbor_depth: 0,
+            neighbor_running: false,
+            neighbor_pending: Vec::new(),
+            recent_torch_toggles: Vec::new(),
         }
     }
 
@@ -39,6 +86,10 @@ impl<'block, const N: usize> Cluster<'block, N> {
 
     pub fn palette_mut(&mut self) -> &mut Palette<'block, N> {
         &mut self.palette
+    }
+
+    pub const fn game_time(&self) -> u64 {
+        self.game_time
     }
 
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk<N>> {
@@ -68,11 +119,207 @@ impl<'block, const N: usize> Cluster<'block, N> {
     /// Sets the block state and returns the previous state, or `None` when
     /// `pos.y()` is outside the chunk's vertical range. The containing chunk
     /// is created on demand, like `Level#setBlock` loading its chunk.
+    ///
+    /// This is the raw storage write; it does not run block hooks or notify
+    /// neighbors. Use [`Cluster::set_block`] for `Level#setBlock` semantics.
     pub fn set_block_state(&mut self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
         Chunk::<N>::section_index(pos.y())?;
 
         self.get_or_create_chunk(pos.chunk_pos())
             .set_block_state(pos, state)
+    }
+
+    /// `Level#setBlock(pos, state, flags)`. Runs `onRemove`/`onPlace` and, when
+    /// flag `1` is set, notifies neighbors. Flag `64` marks piston moves.
+    /// Returns `false` when the position is out of range or the state is
+    /// unchanged, matching vanilla.
+    pub fn set_block(&mut self, pos: BlockPos, state: BlockState, flags: u32) -> bool {
+        let Some(old_state) = self.set_block_state(pos, state) else {
+            return false;
+        };
+        if old_state == state {
+            return false;
+        }
+
+        let moved_by_piston = (flags & 64) != 0;
+
+        // `LevelChunk#setBlockState` runs the old block's `onRemove` then the
+        // new block's `onPlace` before `markAndNotifyBlock` notifies neighbors.
+        if let Some(old_block) = self.palette.get(old_state) {
+            old_block.on_remove(OnRemoveArgs {
+                cluster: self,
+                state: &old_state,
+                new_state: &state,
+                position: &pos,
+                moved_by_piston,
+            });
+        }
+        if let Some(new_block) = self.palette.get(state) {
+            new_block.on_place(OnPlaceArgs {
+                cluster: self,
+                state: &state,
+                old_state: &old_state,
+                position: &pos,
+                moved_by_piston,
+            });
+        }
+
+        if (flags & 1) != 0 {
+            self.update_neighbors_at(pos, state);
+        }
+
+        true
+    }
+
+    /// `Level#removeBlock`.
+    pub fn remove_block(&mut self, pos: BlockPos, moved_by_piston: bool) -> bool {
+        self.set_block(pos, BlockState::AIR, if moved_by_piston { 64 } else { 3 })
+    }
+
+    /// `Level#updateNeighborsAt`: notifies all six neighbors of `pos`.
+    pub fn update_neighbors_at(&mut self, pos: BlockPos, source: BlockState) {
+        self.add_and_run_neighbor_update(NeighborUpdate::Neighbors { pos, source });
+    }
+
+    /// `CollectingNeighborUpdater#addAndRun`: queue reentrant updates, otherwise
+    /// drain the queue. Updates are processed iteratively (LIFO) so deep
+    /// redstone feedback does not overflow the call stack, and each carries its
+    /// depth so the `MAX_NEIGHBOR_UPDATE_DEPTH` cap matches recursive vanilla.
+    fn add_and_run_neighbor_update(&mut self, update: NeighborUpdate) {
+        if self.neighbor_running {
+            self.neighbor_pending.push((update, self.neighbor_depth));
+            return;
+        }
+        self.neighbor_running = true;
+        self.neighbor_pending.push((update, 0));
+        self.run_neighbor_updates();
+        self.neighbor_running = false;
+    }
+
+    fn run_neighbor_updates(&mut self) {
+        while let Some((update, depth)) = self.neighbor_pending.pop() {
+            if depth >= MAX_NEIGHBOR_UPDATE_DEPTH {
+                continue;
+            }
+            self.neighbor_depth = depth + 1;
+
+            match update {
+                NeighborUpdate::Neighbors { pos, source } => {
+                    // Push reversed so neighbors pop in `Direction.values()`
+                    // order, matching the recursive walk.
+                    for direction in Direction::ALL.iter().rev() {
+                        self.neighbor_pending.push((
+                            NeighborUpdate::Changed {
+                                pos: pos.relative(*direction),
+                                source,
+                                from_pos: pos,
+                            },
+                            depth + 1,
+                        ));
+                    }
+                }
+                NeighborUpdate::Changed {
+                    pos,
+                    source,
+                    from_pos,
+                } => {
+                    if let Some(state) = self.get_block_state(pos)
+                        && let Some(block) = self.palette.get(state)
+                    {
+                        block.neighbor_changed(NeighborChangedArgs {
+                            cluster: self,
+                            state: &state,
+                            position: &pos,
+                            source,
+                            from_pos: &from_pos,
+                        });
+                    }
+                }
+            }
+        }
+        self.neighbor_depth = 0;
+    }
+
+    /// `BlockGetter#isRedstoneConductor` for the block at `pos`.
+    pub fn is_redstone_conductor(&self, pos: BlockPos, state: BlockState) -> bool {
+        self.palette.get(state).is_some_and(|block| {
+            block.is_redstone_conductor(ConductorArgs {
+                cluster: self,
+                state: &state,
+                position: &pos,
+            })
+        })
+    }
+
+    /// `Level#getSignal`: strong signal plus weak power through a conductor.
+    pub fn get_signal(&self, pos: BlockPos, direction: Direction) -> i32 {
+        let Some(state) = self.get_block_state(pos) else {
+            return 0;
+        };
+        let Some(block) = self.palette.get(state) else {
+            return 0;
+        };
+        let strong = block.get_signal(SignalArgs {
+            cluster: self,
+            state: &state,
+            position: &pos,
+            direction,
+        });
+        if block.is_redstone_conductor(ConductorArgs {
+            cluster: self,
+            state: &state,
+            position: &pos,
+        }) {
+            strong.max(self.get_direct_signal_to(pos))
+        } else {
+            strong
+        }
+    }
+
+    /// `Level#getDirectSignal`.
+    pub fn get_direct_signal(&self, pos: BlockPos, direction: Direction) -> i32 {
+        let Some(state) = self.get_block_state(pos) else {
+            return 0;
+        };
+        let Some(block) = self.palette.get(state) else {
+            return 0;
+        };
+        block.get_direct_signal(SignalArgs {
+            cluster: self,
+            state: &state,
+            position: &pos,
+            direction,
+        })
+    }
+
+    /// `Level#getDirectSignalTo`: strongest direct signal into `pos`.
+    pub fn get_direct_signal_to(&self, pos: BlockPos) -> i32 {
+        let mut best = 0;
+        for direction in Direction::ALL {
+            best = best.max(self.get_direct_signal(pos.relative(direction), direction));
+            if best >= 15 {
+                return best;
+            }
+        }
+        best
+    }
+
+    /// `Level#getBestNeighborSignal`: strongest signal from any neighbor.
+    pub fn get_best_neighbor_signal(&self, pos: BlockPos) -> i32 {
+        let mut best = 0;
+        for direction in Direction::ALL {
+            let signal = self.get_signal(pos.relative(direction), direction);
+            if signal >= 15 {
+                return signal;
+            }
+            best = best.max(signal);
+        }
+        best
+    }
+
+    /// `Level#hasNeighborSignal`.
+    pub fn has_neighbor_signal(&self, pos: BlockPos) -> bool {
+        self.get_best_neighbor_signal(pos) > 0
     }
 
     pub fn schedule_block_tick(
@@ -95,9 +342,49 @@ impl<'block, const N: usize> Cluster<'block, N> {
         self.schedule_block_tick(pos, block_state, ticks_after, TickPriority::Normal);
     }
 
+    /// `LevelTicks#willTickThisTick`.
+    pub fn will_tick_this_tick(&self, pos: BlockPos, block_state: BlockState) -> bool {
+        self.block_ticks.will_tick_this_tick(pos, &block_state)
+    }
+
+    /// Drops torch toggles older than `RECENT_TOGGLE_TIMER`, like the prune
+    /// loop at the top of `RedstoneTorchBlock#tick`.
+    pub fn prune_torch_toggles(&mut self) {
+        while let Some(front) = self.recent_torch_toggles.first() {
+            if self.game_time.saturating_sub(front.when) > RECENT_TOGGLE_TIMER {
+                self.recent_torch_toggles.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// `RedstoneTorchBlock#isToggledTooFrequently`.
+    pub fn is_torch_toggled_too_frequently(&mut self, pos: BlockPos, self_toggle: bool) -> bool {
+        if self_toggle {
+            self.recent_torch_toggles.push(TorchToggle {
+                pos,
+                when: self.game_time,
+            });
+        }
+
+        let mut count = 0;
+        for toggle in &self.recent_torch_toggles {
+            if toggle.pos == pos {
+                count += 1;
+                if count >= MAX_RECENT_TOGGLES {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn tick(&mut self) {
-        // `ServerLevel#tick` handles pending ticks before ticking the chunk
-        // source, block events, entities and block entities.
+        // `ServerLevel#tick` advances the game time, then handles pending ticks
+        // before ticking the chunk source, block events, entities and block
+        // entities.
+        self.game_time = self.game_time.saturating_add(1);
         let schedules = self.block_ticks.tick_limited(MAX_SCHEDULED_TICKS_PER_TICK);
         for (pos, scheduled_state) in schedules {
             self.tick_block(pos, scheduled_state);
@@ -115,7 +402,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
         // chunk source and entities. `block_entities` does not exist yet.
     }
 
-    fn tick_block(&self, pos: BlockPos, scheduled_state: BlockState) {
+    fn tick_block(&mut self, pos: BlockPos, scheduled_state: BlockState) {
         // `ServerLevel#tickBlock` re-reads the current state and only calls
         // the block if it is still the scheduled block type. This also drops
         // stale ticks whose chunk has been unloaded.
@@ -139,7 +426,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
 
         block.on_scheduled_tick(OnScheduledTickArgs {
             cluster: self,
-            block: &current_state,
+            state: &current_state,
             position: &pos,
         });
     }
@@ -164,14 +451,14 @@ mod tests {
     struct BlockB;
 
     impl<const N: usize> Block<N> for BlockA {
-        fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, N>) {
-            assert_eq!(args.block.raw(), 1);
+        fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
+            assert_eq!(args.state.raw(), 1);
             BLOCK_A_CALLS.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     impl<const N: usize> Block<N> for BlockB {
-        fn on_scheduled_tick(&self, _args: OnScheduledTickArgs<'_, N>) {
+        fn on_scheduled_tick(&self, _args: OnScheduledTickArgs<'_, '_, N>) {
             BLOCK_B_CALLS.fetch_add(1, Ordering::Relaxed);
         }
     }

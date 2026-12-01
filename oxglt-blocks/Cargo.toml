@@ -1,0 +1,8 @@
+[package]
+name = "oxglt-blocks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oxglt-core.workspace = true
+oxglt-util.workspace = true

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "oxglt-blocks"
+version = "0.1.0"
+dependencies = [
+ "oxglt-core",
+ "oxglt-util",
+]
+
+[[package]]
 name = "oxglt-core"
 version = "0.1.0"
 dependencies = [
