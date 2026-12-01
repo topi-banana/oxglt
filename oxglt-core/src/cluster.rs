@@ -1,4 +1,5 @@
 use alloc::{collections::BTreeMap, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use oxglt_util::{
     blockstate::BlockState,
     direction::Direction,
@@ -61,6 +62,11 @@ pub struct Cluster<'block, const N: usize> {
     /// `RedstoneTorchBlock#RECENT_TOGGLES`, keyed per level in vanilla; a
     /// `Cluster` is a single level so it lives here.
     recent_torch_toggles: Vec<TorchToggle>,
+    /// `RedStoneWireBlock#shouldSignal`. Vanilla keeps it on the wire singleton,
+    /// but it is transient measurement state, so it lives per level here to keep
+    /// concurrent levels (e.g. parallel tests) from racing on it. It is cleared
+    /// only while measuring the best non-wire neighbor signal.
+    should_signal: AtomicBool,
     // TODO:
     // fluid_ticks: TickScheduler<..>,
     // block_entities: ..
@@ -77,6 +83,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
             neighbor_running: false,
             neighbor_pending: Vec::new(),
             recent_torch_toggles: Vec::new(),
+            should_signal: AtomicBool::new(true),
         }
     }
 
@@ -90,6 +97,16 @@ impl<'block, const N: usize> Cluster<'block, N> {
 
     pub const fn game_time(&self) -> u64 {
         self.game_time
+    }
+
+    /// Whether wires currently emit signal (`RedStoneWireBlock#shouldSignal`).
+    pub fn should_signal(&self) -> bool {
+        self.should_signal.load(Ordering::Relaxed)
+    }
+
+    /// Sets the wire signal-emission flag; see [`Cluster::should_signal`].
+    pub fn set_should_signal(&self, value: bool) {
+        self.should_signal.store(value, Ordering::Relaxed);
     }
 
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk<N>> {

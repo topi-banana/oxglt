@@ -1,7 +1,5 @@
 //! Redstone dust (`RedStoneWireBlock`).
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use oxglt_core::{
     block::{Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, SignalArgs},
     cluster::Cluster,
@@ -10,16 +8,11 @@ use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
 use super::{RedstoneSide, WIRE_BASE, WIRE_COUNT, observer, repeater};
 
-/// The singleton wire block. `shouldSignal` mirrors the mutable field on
-/// vanilla's `RedStoneWireBlock` instance; it is cleared while measuring the
-/// best *non-wire* neighbor signal so wires do not feed themselves.
-pub struct RedstoneWireBlock {
-    should_signal: AtomicBool,
-}
+/// The singleton wire block. The transient `shouldSignal` flag lives on the
+/// `Cluster` (per level) rather than here so concurrent levels do not race on it.
+pub struct RedstoneWireBlock;
 
-pub static REDSTONE_WIRE: RedstoneWireBlock = RedstoneWireBlock {
-    should_signal: AtomicBool::new(true),
-};
+pub static REDSTONE_WIRE: RedstoneWireBlock = RedstoneWireBlock;
 
 /// Decoded wire state. Property order matches vanilla: NORTH, EAST, SOUTH,
 /// WEST, POWER (POWER varies fastest).
@@ -119,9 +112,9 @@ impl RedstoneWireBlock {
         cluster: &Cluster<'_, N>,
         pos: BlockPos,
     ) -> i32 {
-        self.should_signal.store(false, Ordering::Relaxed);
+        cluster.set_should_signal(false);
         let best = cluster.get_best_neighbor_signal(pos);
-        self.should_signal.store(true, Ordering::Relaxed);
+        cluster.set_should_signal(true);
 
         let mut wire = 0;
         if best < 15 {
@@ -326,11 +319,11 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
     }
 
     fn is_signal_source(&self, _state: BlockState) -> bool {
-        self.should_signal.load(Ordering::Relaxed)
+        true
     }
 
     fn get_signal(&self, args: SignalArgs<'_, N>) -> i32 {
-        if !self.should_signal.load(Ordering::Relaxed) {
+        if !args.cluster.should_signal() {
             return 0;
         }
         let wire = WireState::decode(*args.state);
