@@ -112,6 +112,11 @@ impl<'block, const N: usize> Cluster<'block, N> {
         self.chunks.remove(&pos)
     }
 
+    /// Number of loaded chunks.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
     pub fn get_block_state(&self, pos: BlockPos) -> Option<BlockState> {
         self.chunks.get(&pos.chunk_pos())?.get_block_state(pos)
     }
@@ -345,6 +350,16 @@ impl<'block, const N: usize> Cluster<'block, N> {
     /// `LevelTicks#willTickThisTick`.
     pub fn will_tick_this_tick(&self, pos: BlockPos, block_state: BlockState) -> bool {
         self.block_ticks.will_tick_this_tick(pos, &block_state)
+    }
+
+    /// Whether a block tick for `block_state` at `pos` is still pending.
+    pub fn has_scheduled_block_tick(&self, pos: BlockPos, block_state: BlockState) -> bool {
+        self.block_ticks.has_scheduled_tick(pos, &block_state)
+    }
+
+    /// Number of pending block ticks across all positions.
+    pub fn pending_block_ticks(&self) -> usize {
+        self.block_ticks.len()
     }
 
     /// Drops torch toggles older than `RECENT_TOGGLE_TIMER`, like the prune
