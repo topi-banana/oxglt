@@ -1,5 +1,5 @@
-//! Redstone components: dust (wire), torches, wall torches, repeaters and
-//! comparators.
+//! Redstone components: dust (wire), torches, wall torches, repeaters,
+//! comparators and observers.
 //!
 //! Block state ids are assigned by this crate because there is no block-state
 //! registry yet. Each block owns a contiguous range; the layout within a range
@@ -8,6 +8,7 @@
 
 pub mod comparator;
 pub mod diode;
+pub mod observer;
 pub mod repeater;
 pub mod torch;
 pub mod wall_torch;
@@ -17,6 +18,7 @@ use oxglt_core::palette::Palette;
 use oxglt_util::blockstate::BlockState;
 
 pub use comparator::{COMPARATOR, ComparatorBlock};
+pub use observer::{OBSERVER, ObserverBlock};
 pub use repeater::{REPEATER, RepeaterBlock};
 pub use torch::{REDSTONE_TORCH, RedstoneTorchBlock};
 pub use wall_torch::{WALL_REDSTONE_TORCH, WallRedstoneTorchBlock};
@@ -61,6 +63,9 @@ pub const REPEATER_COUNT: u16 = 4 * 4 * 2 * 2; // 64
 // OUTPUT stands in for vanilla's ComparatorBlockEntity output signal.
 pub const COMPARATOR_BASE: u16 = REPEATER_BASE + REPEATER_COUNT;
 pub const COMPARATOR_COUNT: u16 = 4 * 2 * 2 * 16; // 256
+// Observer: FACING (6 directions) then POWERED (2 values).
+pub const OBSERVER_BASE: u16 = COMPARATOR_BASE + COMPARATOR_COUNT;
+pub const OBSERVER_COUNT: u16 = 6 * 2; // 12
 
 /// Registers all redstone block states.
 pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
@@ -79,12 +84,16 @@ pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
     for i in 0..COMPARATOR_COUNT {
         palette.register(BlockState::new(COMPARATOR_BASE + i), &COMPARATOR);
     }
+    for i in 0..OBSERVER_COUNT {
+        palette.register(BlockState::new(OBSERVER_BASE + i), &OBSERVER);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use comparator::{ComparatorMode, comparator_output, comparator_powered, comparator_state};
+    use observer::{observer_powered, observer_state};
     use oxglt_core::{
         block::{Block, ConductorArgs},
         cluster::Cluster,
@@ -457,5 +466,76 @@ mod tests {
 
         c.set_block(pos(0, 0, 0), BlockState::AIR, 3);
         assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
+    }
+
+    #[test]
+    fn observer_pulses_when_watched_block_changes() {
+        let mut c = cluster();
+        for p in [pos(0, 0, 0), pos(2, 0, 0)] {
+            c.set_block(p, SOLID, 3);
+        }
+        // Observer watches west (0,1,0); its output wire sits east (2,1,0).
+        c.set_block(pos(1, 1, 0), observer_state(Direction::West, false), 3);
+        c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3);
+        // Placing a torch on the watched block triggers the pulse.
+        c.set_block(pos(0, 1, 0), torch_state(true), 3);
+
+        c.tick();
+        c.tick();
+        assert!(observer_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+        assert_eq!(power_at(&c, 2), 15);
+
+        // The pulse ends two ticks later.
+        c.tick();
+        c.tick();
+        assert!(!observer_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+        assert_eq!(power_at(&c, 2), 0);
+    }
+
+    #[test]
+    fn observer_ignores_changes_on_other_sides() {
+        let mut c = cluster();
+        c.set_block(pos(1, 1, 0), observer_state(Direction::West, false), 3);
+        // A change on the output (east) side is not the watched (west) block.
+        c.set_block(pos(2, 1, 0), SOLID, 3);
+        for _ in 0..3 {
+            c.tick();
+        }
+        assert!(!observer_powered(c.get_block_state(pos(1, 1, 0)).unwrap()));
+    }
+
+    #[test]
+    fn observer_pulses_when_watched_repeater_turns_on() {
+        let mut c = cluster();
+        for x in 0..4 {
+            c.set_block(pos(x, 0, 0), SOLID, 3);
+        }
+        c.set_block(pos(0, 1, 0), torch_state(true), 3);
+        c.set_block(
+            pos(1, 1, 0),
+            repeater_state(Direction::West, 1, false, false),
+            3,
+        );
+        // Observer watches the repeater to its west; output wire further east.
+        c.set_block(pos(2, 1, 0), observer_state(Direction::West, false), 3);
+        c.set_block(pos(3, 1, 0), DEFAULT_WIRE, 3);
+
+        // Repeater turns on after its delay, then the observer pulse follows.
+        for _ in 0..3 {
+            c.tick();
+        }
+        assert!(observer_powered(c.get_block_state(pos(2, 1, 0)).unwrap()));
+        assert_eq!(power_at(&c, 3), 15);
+    }
+
+    #[test]
+    fn observer_watches_vertical_directions() {
+        let mut c = cluster();
+        // Facing down, the observer watches the block directly below it.
+        c.set_block(pos(0, 2, 0), observer_state(Direction::Down, false), 3);
+        c.set_block(pos(0, 1, 0), SOLID, 3);
+        c.tick();
+        c.tick();
+        assert!(observer_powered(c.get_block_state(pos(0, 2, 0)).unwrap()));
     }
 }
