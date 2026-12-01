@@ -1,0 +1,7 @@
+[package]
+name = "oxglt-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oxglt-util.workspace = true

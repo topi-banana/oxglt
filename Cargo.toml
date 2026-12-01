@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["oxglt-core", "oxglt-util"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+oxglt-core = { path = "oxglt-core" }
+oxglt-util = { path = "oxglt-util" }
