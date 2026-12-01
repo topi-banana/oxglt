@@ -1,0 +1,13 @@
+[package]
+name = "oxglt-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oxglt-blocks.workspace = true
+oxglt-core.workspace = true
+oxglt-util.workspace = true
+
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
