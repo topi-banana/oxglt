@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use oxglt_util::{
     blockstate::BlockState,
@@ -11,6 +11,7 @@ use crate::{
         ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs,
         OnScheduledTickArgs, SignalArgs,
     },
+    block_entity::{BlockEntity, BlockEntityTickArgs},
     chunk::Chunk,
     palette::Palette,
     scheduler::{TickPriority, TickScheduler},
@@ -67,9 +68,28 @@ pub struct Cluster<'block, const N: usize> {
     /// concurrent levels (e.g. parallel tests) from racing on it. It is cleared
     /// only while measuring the best non-wire neighbor signal.
     should_signal: AtomicBool,
+    /// `Level#blockEntityTickers`: the registered block entities, iterated in
+    /// registration order (vanilla appends to an `ArrayList`). This single
+    /// list also plays the part of the chunks' block-entity maps: there is at
+    /// most one live entity per position. A slot is `None` only while its
+    /// entity is moved out for its own tick, so the rest of the list stays
+    /// reachable through `&mut Cluster` during that tick.
+    block_entities: Vec<Option<Box<dyn BlockEntity<N>>>>,
+    /// `Level#pendingBlockEntityTickers`: entities registered while the
+    /// block-entity pass is running, promoted at the start of the next pass.
+    pending_block_entities: Vec<Box<dyn BlockEntity<N>>>,
+    /// `Level#tickingBlockEntities`.
+    ticking_block_entities: bool,
+    /// Position of the entity currently moved out of its slot for its tick.
+    /// Rust cannot alias it the way vanilla's chunk map does while it is
+    /// mutably borrowed, so cluster lookups miss it for that window.
+    ticking_pos: Option<BlockPos>,
+    /// `remove_block_entity` hit [`Cluster::ticking_pos`]: mark the entity
+    /// removed when its tick returns, like vanilla's `setRemoved` reaching
+    /// the same object through the chunk map.
+    ticking_removal: bool,
     // TODO:
     // fluid_ticks: TickScheduler<..>,
-    // block_entities: ..
 }
 
 impl<'block, const N: usize> Cluster<'block, N> {
@@ -84,6 +104,11 @@ impl<'block, const N: usize> Cluster<'block, N> {
             neighbor_pending: Vec::new(),
             recent_torch_toggles: Vec::new(),
             should_signal: AtomicBool::new(true),
+            block_entities: Vec::new(),
+            pending_block_entities: Vec::new(),
+            ticking_block_entities: false,
+            ticking_pos: None,
+            ticking_removal: false,
         }
     }
 
@@ -126,6 +151,23 @@ impl<'block, const N: usize> Cluster<'block, N> {
     }
 
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk<N>> {
+        // `ServerLevel#unload` runs `LevelChunk#clearAllBlockEntities`: every
+        // block entity in the chunk is marked removed, and its ticker slot is
+        // dropped on the next block-entity pass.
+        for entity in self
+            .block_entities
+            .iter_mut()
+            .filter_map(|slot| slot.as_deref_mut())
+        {
+            if entity.pos().chunk_pos() == pos {
+                entity.set_removed();
+            }
+        }
+        for entity in &mut self.pending_block_entities {
+            if entity.pos().chunk_pos() == pos {
+                entity.set_removed();
+            }
+        }
         self.chunks.remove(&pos)
     }
 
@@ -449,6 +491,101 @@ impl<'block, const N: usize> Cluster<'block, N> {
         false
     }
 
+    /// `ServerLevel#shouldTickBlocksAt`: whether the chunk containing `pos`
+    /// is loaded for block ticking. Every chunk in the cluster is a full
+    /// ticking chunk (there is no ticket/distance system yet), so this is
+    /// chunk presence.
+    pub fn should_tick_blocks_at(&self, pos: BlockPos) -> bool {
+        self.chunks.contains_key(&pos.chunk_pos())
+    }
+
+    /// Registers a block entity, combining `LevelChunk#addAndRegisterBlockEntity`
+    /// and `Level#addBlockEntityTicker`.
+    ///
+    /// Like `LevelChunk#setBlockEntity`, the entity is cleared of its removed
+    /// flag and replaces any live entity at its position; like
+    /// `LevelChunk#updateBlockEntityTicker`, a replacement rebinds the
+    /// existing slot in place, keeping its position in the iteration order.
+    /// A genuinely new entity is appended to the list, or queued in
+    /// `pendingBlockEntityTickers` when registered during the block-entity
+    /// pass, so it first ticks on the next pass.
+    pub fn add_block_entity(&mut self, mut entity: Box<dyn BlockEntity<N>>) {
+        entity.clear_removed();
+        let pos = entity.pos();
+
+        if let Some(slot) = self.block_entities.iter_mut().find(|slot| {
+            slot.as_ref()
+                .is_some_and(|entity| !entity.is_removed() && entity.pos() == pos)
+        }) {
+            if let Some(mut old) = slot.take() {
+                old.set_removed();
+            }
+            *slot = Some(entity);
+            return;
+        }
+        if let Some(slot) = self
+            .pending_block_entities
+            .iter_mut()
+            .find(|entity| !entity.is_removed() && entity.pos() == pos)
+        {
+            let mut old = core::mem::replace(slot, entity);
+            old.set_removed();
+            return;
+        }
+
+        if self.ticking_block_entities {
+            self.pending_block_entities.push(entity);
+        } else {
+            self.block_entities.push(Some(entity));
+        }
+    }
+
+    /// `LevelChunk#removeBlockEntity`: marks the entity at `pos` removed. It
+    /// stops ticking immediately and its slot is dropped on the next
+    /// block-entity pass, like a ticker rebound to `NULL_TICKER`.
+    pub fn remove_block_entity(&mut self, pos: BlockPos) {
+        if let Some(entity) = self.get_block_entity_mut(pos) {
+            entity.set_removed();
+        } else if self.ticking_pos == Some(pos) {
+            // The entity is out of its slot for its own tick; vanilla's
+            // `setRemoved` reaches the same object through the chunk map, so
+            // mark it when the tick returns.
+            self.ticking_removal = true;
+        }
+    }
+
+    /// `LevelChunk#getBlockEntity` with `EntityCreationType.CHECK`: the live
+    /// entity at `pos`, without creating one. Removed entities read as
+    /// absent, like vanilla dropping them from the chunk map.
+    pub fn get_block_entity(&self, pos: BlockPos) -> Option<&dyn BlockEntity<N>> {
+        self.block_entities
+            .iter()
+            .filter_map(|slot| slot.as_deref())
+            .chain(self.pending_block_entities.iter().map(|entity| &**entity))
+            .find(|entity| !entity.is_removed() && entity.pos() == pos)
+    }
+
+    /// Mutable [`Cluster::get_block_entity`].
+    pub fn get_block_entity_mut(
+        &mut self,
+        pos: BlockPos,
+    ) -> Option<&mut (dyn BlockEntity<N> + '_)> {
+        for slot in &mut self.block_entities {
+            if let Some(entity) = slot.as_deref_mut()
+                && !entity.is_removed()
+                && entity.pos() == pos
+            {
+                return Some(entity);
+            }
+        }
+        for entity in &mut self.pending_block_entities {
+            if !entity.is_removed() && entity.pos() == pos {
+                return Some(&mut **entity);
+            }
+        }
+        None
+    }
+
     pub fn tick(&mut self) {
         // `ServerLevel#tick` advances the game time, then handles pending ticks
         // before ticking the chunk source, block events, entities and block
@@ -467,8 +604,11 @@ impl<'block, const N: usize> Cluster<'block, N> {
         // There is no fluid state/registry in this crate yet, so there is
         // nothing to dispatch here.
         //
-        // Block entities are ticked later in `ServerLevel#tick`, after the
-        // chunk source and entities. `block_entities` does not exist yet.
+        // `ServerLevel#tick` runs the chunk source, block events and entities
+        // between the scheduled ticks and `Level#tickBlockEntities`; none of
+        // those systems exist here yet, so the block-entity pass follows the
+        // scheduled ticks directly.
+        self.tick_block_entities();
     }
 
     fn tick_block(&mut self, pos: BlockPos, scheduled_state: BlockState) {
@@ -499,6 +639,84 @@ impl<'block, const N: usize> Cluster<'block, N> {
             position: &pos,
         });
     }
+
+    /// `Level#tickBlockEntities` (26.3): promote pending tickers, then walk
+    /// the list in registration order, dropping removed entries and ticking
+    /// the rest whose chunk is loaded for block ticking.
+    fn tick_block_entities(&mut self) {
+        self.ticking_block_entities = true;
+        // 26.3 merges `pendingBlockEntityTickers` at the start of the pass
+        // (older versions appended them at the end); either way an entity
+        // registered during a pass first ticks on the next one.
+        if !self.pending_block_entities.is_empty() {
+            self.block_entities
+                .extend(self.pending_block_entities.drain(..).map(Some));
+        }
+
+        let mut i = 0;
+        while i < self.block_entities.len() {
+            let Some((pos, removed)) = self.block_entities[i]
+                .as_ref()
+                .map(|entity| (entity.pos(), entity.is_removed()))
+            else {
+                // A slot is only empty while its entity is out for a tick,
+                // and passes never run concurrently with themselves.
+                i += 1;
+                continue;
+            };
+            if removed {
+                self.block_entities.remove(i);
+                continue;
+            }
+
+            if self.should_tick_blocks_at(pos) {
+                // Move the entity out of its slot so its tick can borrow the
+                // whole cluster. The slot index stays valid: registrations
+                // during the tick queue in `pending` (or rebind another slot
+                // in place) and removals only mark.
+                let mut entity = self.block_entities[i].take().unwrap();
+                self.ticking_pos = Some(pos);
+                // `BoundTickingBlockEntity#tick` re-reads the state from chunk
+                // storage and skips entities whose type no longer matches it.
+                if let Some(state) = self.get_block_state(pos)
+                    && entity.is_valid_block_state(state)
+                {
+                    entity.tick(BlockEntityTickArgs {
+                        cluster: self,
+                        state: &state,
+                        position: &pos,
+                    });
+                }
+                self.ticking_pos = None;
+
+                // Removals that could not reach the entity while it was out:
+                // `remove_block_entity` at its position, or its chunk being
+                // unloaded (`clearAllBlockEntities`).
+                let deferred_removal =
+                    self.ticking_removal || !self.chunks.contains_key(&pos.chunk_pos());
+                self.ticking_removal = false;
+                if deferred_removal {
+                    entity.set_removed();
+                    self.block_entities[i] = Some(entity);
+                } else if let Some(pending) = self
+                    .pending_block_entities
+                    .iter()
+                    .position(|entity| entity.pos() == pos)
+                {
+                    // A replacement registered while the entity was out
+                    // rebinds this slot (`updateBlockEntityTicker`), keeping
+                    // its position in the iteration order; the outgoing
+                    // entity was marked removed by `setBlockEntity`.
+                    entity.set_removed();
+                    self.block_entities[i] = Some(self.pending_block_entities.remove(pending));
+                } else {
+                    self.block_entities[i] = Some(entity);
+                }
+            }
+            i += 1;
+        }
+        self.ticking_block_entities = false;
+    }
 }
 
 impl<'block, const N: usize> Default for Cluster<'block, N> {
@@ -511,6 +729,8 @@ impl<'block, const N: usize> Default for Cluster<'block, N> {
 mod tests {
     use super::*;
     use crate::block::Block;
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static BLOCK_A_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -567,5 +787,395 @@ mod tests {
         cluster.tick();
         assert_eq!(BLOCK_A_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(BLOCK_B_CALLS.load(Ordering::Relaxed), 0);
+    }
+
+    /// `(id, tick count)` pairs recorded by [`TestEntity::tick`], proving both
+    /// the iteration order and that ticks mutate the entity's own data.
+    type TickLog = Rc<RefCell<Vec<(usize, usize)>>>;
+    type OnTick<const N: usize> =
+        Rc<RefCell<dyn for<'a, 'b> FnMut(&'a mut Cluster<'b, N>, BlockPos, BlockState)>>;
+
+    struct TestEntity<const N: usize> {
+        pos: BlockPos,
+        removed: bool,
+        id: usize,
+        ticks: usize,
+        log: TickLog,
+        on_tick: Option<OnTick<N>>,
+        valid_state: Option<BlockState>,
+    }
+
+    impl<const N: usize> TestEntity<N> {
+        fn new(pos: BlockPos, id: usize, log: &TickLog) -> Self {
+            Self {
+                pos,
+                removed: false,
+                id,
+                ticks: 0,
+                log: log.clone(),
+                on_tick: None,
+                valid_state: None,
+            }
+        }
+
+        fn boxed(pos: BlockPos, id: usize, log: &TickLog) -> Box<dyn BlockEntity<N>> {
+            Box::new(Self::new(pos, id, log))
+        }
+    }
+
+    impl<const N: usize> BlockEntity<N> for TestEntity<N> {
+        fn pos(&self) -> BlockPos {
+            self.pos
+        }
+
+        fn is_removed(&self) -> bool {
+            self.removed
+        }
+
+        fn set_removed(&mut self) {
+            self.removed = true;
+        }
+
+        fn clear_removed(&mut self) {
+            self.removed = false;
+        }
+
+        fn is_valid_block_state(&self, state: BlockState) -> bool {
+            self.valid_state.is_none_or(|valid| valid == state)
+        }
+
+        fn tick(&mut self, args: BlockEntityTickArgs<'_, '_, N>) {
+            self.ticks += 1;
+            self.log.borrow_mut().push((self.id, self.ticks));
+            if let Some(on_tick) = self.on_tick.clone() {
+                on_tick.borrow_mut()(args.cluster, *args.position, *args.state);
+            }
+        }
+    }
+
+    fn cluster_with_chunks<const N: usize>(positions: &[BlockPos]) -> Cluster<'static, N> {
+        let mut cluster = Cluster::<N>::default();
+        for &pos in positions {
+            cluster.get_or_create_chunk(pos.chunk_pos());
+        }
+        cluster
+    }
+
+    #[test]
+    fn ticks_block_entities_in_registration_order() {
+        let log = TickLog::default();
+        // Deliberately not in position order: vanilla iterates the ticker
+        // list in the order tickers were added, not spatially.
+        let positions = [
+            BlockPos::new(5, 0, 0),
+            BlockPos::new(1, 0, 0),
+            BlockPos::new(3, 0, 0),
+        ];
+        let mut cluster = cluster_with_chunks::<24>(&positions);
+        for (id, &pos) in positions.iter().enumerate() {
+            cluster.add_block_entity(TestEntity::boxed(pos, id, &log));
+        }
+
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1), (2, 1)]);
+        cluster.tick();
+        assert_eq!(
+            *log.borrow(),
+            [(0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)]
+        );
+    }
+
+    #[test]
+    fn block_entities_registered_during_a_tick_first_tick_on_the_next_pass() {
+        let log = TickLog::default();
+        let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0));
+        let mut cluster = cluster_with_chunks::<24>(&[a, b]);
+
+        let mut first = TestEntity::new(a, 0, &log);
+        let spawn_log = log.clone();
+        let action: OnTick<24> =
+            Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _, _| {
+                if cluster.get_block_entity(b).is_none() {
+                    cluster.add_block_entity(TestEntity::boxed(b, 1, &spawn_log));
+                }
+            }));
+        first.on_tick = Some(action);
+        cluster.add_block_entity(Box::new(first));
+
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1)]);
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (0, 2), (1, 1)]);
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (0, 2), (1, 1), (0, 3), (1, 2)]);
+    }
+
+    static SPAWNED_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+    struct SpawnedEntity {
+        pos: BlockPos,
+        removed: bool,
+    }
+
+    impl<const N: usize> BlockEntity<N> for SpawnedEntity {
+        fn pos(&self) -> BlockPos {
+            self.pos
+        }
+
+        fn is_removed(&self) -> bool {
+            self.removed
+        }
+
+        fn set_removed(&mut self) {
+            self.removed = true;
+        }
+
+        fn clear_removed(&mut self) {
+            self.removed = false;
+        }
+
+        fn tick(&mut self, _args: BlockEntityTickArgs<'_, '_, N>) {
+            SPAWNED_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct EntitySpawningBlock;
+
+    impl<const N: usize> Block<N> for EntitySpawningBlock {
+        fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
+            args.cluster.add_block_entity(Box::new(SpawnedEntity {
+                pos: *args.position,
+                removed: false,
+            }));
+        }
+    }
+
+    #[test]
+    fn block_entities_registered_by_a_scheduled_tick_tick_the_same_tick() {
+        SPAWNED_TICKS.store(0, Ordering::Relaxed);
+        let mut palette = Palette::new();
+        palette.register(BlockState::new(3), &EntitySpawningBlock);
+        let mut cluster = Cluster::<24>::new(palette);
+
+        let pos = BlockPos::new(0, 0, 0);
+        cluster.set_block_state(pos, BlockState::new(3)).unwrap();
+        cluster.schedule_block_tick_normal(pos, BlockState::new(3), 1);
+
+        // Scheduled block ticks run before the block-entity pass, while
+        // `tickingBlockEntities` is false, so the new ticker joins the list
+        // and ticks this same tick.
+        cluster.tick();
+        assert_eq!(SPAWNED_TICKS.load(Ordering::Relaxed), 1);
+        cluster.tick();
+        assert_eq!(SPAWNED_TICKS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn removed_block_entities_never_tick_and_are_dropped() {
+        let log = TickLog::default();
+        let positions = [
+            BlockPos::new(0, 0, 0),
+            BlockPos::new(1, 0, 0),
+            BlockPos::new(2, 0, 0),
+        ];
+        let mut cluster = cluster_with_chunks::<24>(&positions);
+        for (id, &pos) in positions.iter().enumerate() {
+            cluster.add_block_entity(TestEntity::boxed(pos, id, &log));
+        }
+
+        cluster.remove_block_entity(positions[1]);
+        assert!(cluster.get_block_entity(positions[1]).is_none());
+
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (2, 1)]);
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (2, 1), (0, 2), (2, 2)]);
+    }
+
+    #[test]
+    fn removal_during_a_tick_skips_and_prunes_the_target() {
+        let log = TickLog::default();
+        let (a, b, c) = (
+            BlockPos::new(0, 0, 0),
+            BlockPos::new(1, 0, 0),
+            BlockPos::new(2, 0, 0),
+        );
+        let mut cluster = cluster_with_chunks::<24>(&[a, b, c]);
+
+        let mut first = TestEntity::new(a, 0, &log);
+        let seen = Rc::new(RefCell::new(false));
+        let action_seen = seen.clone();
+        let action: OnTick<24> =
+            Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _, _| {
+                // Other entities stay queryable while one is out for its tick.
+                *action_seen.borrow_mut() = cluster.get_block_entity(c).is_some();
+                cluster.remove_block_entity(c);
+            }));
+        first.on_tick = Some(action);
+        cluster.add_block_entity(Box::new(first));
+        cluster.add_block_entity(TestEntity::boxed(b, 1, &log));
+        cluster.add_block_entity(TestEntity::boxed(c, 2, &log));
+
+        cluster.tick();
+        assert!(*seen.borrow());
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1)]);
+        assert!(cluster.get_block_entity(c).is_none());
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1), (0, 2), (1, 2)]);
+    }
+
+    #[test]
+    fn self_removal_during_a_tick_is_applied_when_the_tick_returns() {
+        let log = TickLog::default();
+        let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0));
+        let mut cluster = cluster_with_chunks::<24>(&[a, b]);
+
+        let mut first = TestEntity::new(a, 0, &log);
+        let action: OnTick<24> =
+            Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _, _| {
+                cluster.remove_block_entity(a);
+            }));
+        first.on_tick = Some(action);
+        cluster.add_block_entity(Box::new(first));
+        cluster.add_block_entity(TestEntity::boxed(b, 1, &log));
+
+        // Vanilla yields the ticker before ticking it, so an entity removed
+        // by its own tick still ran once and is dropped on the next pass.
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1)]);
+        assert!(cluster.get_block_entity(a).is_none());
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn replacing_a_block_entity_keeps_its_iteration_slot() {
+        let log = TickLog::default();
+        let (a, b, c) = (
+            BlockPos::new(0, 0, 0),
+            BlockPos::new(1, 0, 0),
+            BlockPos::new(2, 0, 0),
+        );
+        let mut cluster = cluster_with_chunks::<24>(&[a, b, c]);
+        cluster.add_block_entity(TestEntity::boxed(a, 0, &log));
+        cluster.add_block_entity(TestEntity::boxed(b, 1, &log));
+        cluster.add_block_entity(TestEntity::boxed(c, 2, &log));
+
+        // `updateBlockEntityTicker` rebinds the existing wrapper in place.
+        cluster.add_block_entity(TestEntity::boxed(b, 3, &log));
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (3, 1), (2, 1)]);
+
+        // A replacement registered during the pass rebinds a later slot, so
+        // the new entity ticks this pass in the old one's place.
+        let log = TickLog::default();
+        let mut cluster = cluster_with_chunks::<24>(&[a, b, c]);
+        let mut first = TestEntity::new(a, 0, &log);
+        let replace_log = log.clone();
+        let action: OnTick<24> =
+            Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _, _| {
+                cluster.add_block_entity(TestEntity::boxed(c, 4, &replace_log));
+            }));
+        first.on_tick = Some(action);
+        cluster.add_block_entity(Box::new(first));
+        cluster.add_block_entity(TestEntity::boxed(b, 1, &log));
+        cluster.add_block_entity(TestEntity::boxed(c, 2, &log));
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1), (4, 1)]);
+
+        // Replacing the entity that is out for its own tick keeps the slot
+        // for the replacement on the next pass.
+        let log = TickLog::default();
+        let mut cluster = cluster_with_chunks::<24>(&[a, b]);
+        let mut first = TestEntity::new(a, 0, &log);
+        let replace_log = log.clone();
+        let action: OnTick<24> =
+            Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _, _| {
+                cluster.add_block_entity(TestEntity::boxed(a, 5, &replace_log));
+            }));
+        first.on_tick = Some(action);
+        cluster.add_block_entity(Box::new(first));
+        cluster.add_block_entity(TestEntity::boxed(b, 1, &log));
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1)]);
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (1, 1), (5, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn block_entities_without_a_loaded_chunk_do_not_tick() {
+        let log = TickLog::default();
+        let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(16, 0, 0));
+        let mut cluster = Cluster::<24>::default();
+        cluster.get_or_create_chunk(a.chunk_pos());
+        cluster.add_block_entity(TestEntity::boxed(a, 0, &log));
+        cluster.add_block_entity(TestEntity::boxed(b, 1, &log));
+
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1)]);
+        assert!(cluster.get_block_entity(b).is_some());
+
+        cluster.get_or_create_chunk(b.chunk_pos());
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (0, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn unloading_a_chunk_removes_its_block_entities() {
+        let log = TickLog::default();
+        let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(16, 0, 0));
+        let mut cluster = cluster_with_chunks::<24>(&[a, b]);
+        cluster.add_block_entity(TestEntity::boxed(a, 0, &log));
+        cluster.add_block_entity(TestEntity::boxed(b, 1, &log));
+
+        cluster.remove_chunk(b.chunk_pos());
+        assert!(cluster.get_block_entity(b).is_none());
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1)]);
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1), (0, 2)]);
+    }
+
+    #[test]
+    fn tick_receives_the_current_block_state_and_position() {
+        let log = TickLog::default();
+        let pos = BlockPos::new(0, 0, 0);
+        let mut cluster = cluster_with_chunks::<24>(&[pos]);
+        cluster.set_block_state(pos, BlockState::new(7)).unwrap();
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let action_seen = seen.clone();
+        let mut entity = TestEntity::new(pos, 0, &log);
+        let action: OnTick<24> =
+            Rc::new(RefCell::new(move |_: &mut Cluster<'_, 24>, pos, state| {
+                action_seen.borrow_mut().push((pos, state));
+            }));
+        entity.on_tick = Some(action);
+        cluster.add_block_entity(Box::new(entity));
+
+        // `BoundTickingBlockEntity` re-reads the state from chunk storage.
+        cluster.set_block_state(pos, BlockState::new(9)).unwrap();
+        cluster.tick();
+        assert_eq!(*seen.borrow(), [(pos, BlockState::new(9))]);
+    }
+
+    #[test]
+    fn an_invalid_block_state_skips_the_tick() {
+        let log = TickLog::default();
+        let pos = BlockPos::new(0, 0, 0);
+        let mut cluster = cluster_with_chunks::<24>(&[pos]);
+        cluster.set_block_state(pos, BlockState::new(9)).unwrap();
+
+        let mut entity = TestEntity::new(pos, 0, &log);
+        entity.valid_state = Some(BlockState::new(7));
+        cluster.add_block_entity(Box::new(entity));
+
+        cluster.tick();
+        assert!(log.borrow().is_empty());
+        assert!(cluster.get_block_entity(pos).is_some());
+
+        cluster.set_block_state(pos, BlockState::new(7)).unwrap();
+        cluster.tick();
+        assert_eq!(*log.borrow(), [(0, 1)]);
     }
 }
