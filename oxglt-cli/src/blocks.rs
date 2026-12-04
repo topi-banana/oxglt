@@ -319,5 +319,4 @@ pub const fn rotate_all(facing: Direction) -> Direction {
 }
 
 #[cfg(test)]
-#[path = "test/blocks.rs"]
 mod tests;

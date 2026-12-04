@@ -570,5 +570,4 @@ pub fn fmt_pos(pos: BlockPos) -> String {
 }
 
 #[cfg(test)]
-#[path = "test/app.rs"]
 mod tests;

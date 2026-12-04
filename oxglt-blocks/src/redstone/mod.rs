@@ -90,5 +90,4 @@ pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
 }
 
 #[cfg(test)]
-#[path = "../test/redstone.rs"]
 mod tests;

@@ -472,5 +472,4 @@ fn render_help(frame: &mut Frame) {
 }
 
 #[cfg(test)]
-#[path = "test/ui.rs"]
 mod tests;

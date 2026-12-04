@@ -726,5 +726,4 @@ impl<'block, const N: usize> Default for Cluster<'block, N> {
 }
 
 #[cfg(test)]
-#[path = "test/cluster.rs"]
 mod tests;
