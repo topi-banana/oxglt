@@ -33,6 +33,18 @@ pub trait BlockEntity<const N: usize> {
         true
     }
 
+    /// Supports vanilla's `instanceof` checks on block entities (e.g.
+    /// `level.getBlockEntity(pos) instanceof PistonMovingBlockEntity`):
+    /// implementors return `self`, callers downcast to the concrete type.
+    fn as_any(&self) -> &dyn core::any::Any;
+
+    /// `BlockEntity#preRemoveSideEffects`: run when the owning block is
+    /// replaced by another block type, before the entity is removed. The
+    /// cluster moves the entity out of its slot for the call, so it can
+    /// borrow the whole cluster (like [`BlockEntity::tick`]). Skipped when
+    /// the set carries `UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`.
+    fn pre_remove_side_effects(&mut self, _args: PreRemoveSideEffectsArgs<'_, '_, N>) {}
+
     /// `BlockEntityTicker#tick(level, pos, state, entity)`. Defaults to a
     /// no-op: vanilla only registers a ticker for states whose block provides
     /// one, and an entity without a ticker does nothing each tick.
@@ -44,6 +56,15 @@ pub trait BlockEntity<const N: usize> {
 /// `LevelChunk.BoundTickingBlockEntity`, the state is re-read from chunk
 /// storage at tick time rather than cached on the entity.
 pub struct BlockEntityTickArgs<'a, 'block, const N: usize> {
+    pub cluster: &'a mut Cluster<'block, N>,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
+}
+
+/// Arguments for [`BlockEntity::pre_remove_side_effects`], mirroring
+/// `BlockEntity#preRemoveSideEffects(BlockPos, BlockState)` with the level
+/// reference the vanilla entity holds. `state` is the block being removed.
+pub struct PreRemoveSideEffectsArgs<'a, 'block, const N: usize> {
     pub cluster: &'a mut Cluster<'block, N>,
     pub state: &'a BlockState,
     pub position: &'a BlockPos,

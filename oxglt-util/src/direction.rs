@@ -31,6 +31,23 @@ impl Direction {
         Direction::East,
     ];
 
+    /// `Direction#get3DDataValue`: the index in `Direction.values()` order.
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// `Direction#from3DDataValue`: `BY_3D_DATA[Math.abs(id % 6)]`.
+    pub const fn from_3d_data_value(id: i32) -> Direction {
+        match (id % 6).abs() {
+            0 => Direction::Down,
+            1 => Direction::Up,
+            2 => Direction::North,
+            3 => Direction::South,
+            4 => Direction::West,
+            _ => Direction::East,
+        }
+    }
+
     /// `Direction.Plane.HORIZONTAL` (`NORTH, SOUTH, WEST, EAST`).
     pub const HORIZONTAL: [Direction; 4] = [
         Direction::North,

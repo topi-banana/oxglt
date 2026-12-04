@@ -84,8 +84,8 @@ fn selection_round_trips_through_keys() {
     for kind in BlockKind::ALL {
         assert_eq!(BlockKind::from_key(kind.key()), Some(kind));
     }
-    assert_eq!(BlockKind::from_key('8'), None);
-    assert_eq!(BlockKind::from_key('9'), None);
+    assert_eq!(BlockKind::from_key('a'), None);
+    assert_eq!(BlockKind::from_key('+'), None);
 }
 
 #[test]
@@ -101,6 +101,22 @@ fn placement_state_matches_selection() {
     assert_eq!(
         BlockKind::Observer.state(Direction::Up, 1, ComparatorMode::Compare),
         observer_state(Direction::Up, false)
+    );
+    assert_eq!(
+        BlockKind::Piston.state(Direction::Down, 1, ComparatorMode::Compare),
+        oxglt_blocks::piston::piston_state(Direction::Down, false, false)
+    );
+    assert_eq!(
+        BlockKind::StickyPiston.state(Direction::East, 1, ComparatorMode::Compare),
+        oxglt_blocks::piston::piston_state(Direction::East, false, true)
+    );
+    assert_eq!(
+        BlockKind::Slime.state(Direction::North, 1, ComparatorMode::Compare),
+        oxglt_blocks::piston::SLIME
+    );
+    assert_eq!(
+        BlockKind::Honey.state(Direction::North, 1, ComparatorMode::Compare),
+        oxglt_blocks::piston::HONEY
     );
 }
 
