@@ -94,6 +94,77 @@ impl<T: Ord + Clone> TickScheduler<T> {
     /// ticks. Leftover ticks stay scheduled for the next tick, matching
     /// Minecraft's `LevelTicks#tick(currentTick, maxTicksToProcess, ...)`.
     pub fn tick_limited(&mut self, max_ticks: usize) -> Schedules<T> {
+        let mut due = self.collect_due();
+
+        // Keep only up to `max_ticks`; the sorted rest stays in `carry` for the
+        // next tick instead of being re-inserted into a map.
+        if due.len() > max_ticks {
+            self.carry = due.split_off(max_ticks);
+        }
+
+        for scheduled in &due {
+            self.scheduled
+                .remove(&(scheduled.pos, scheduled.value.clone()));
+        }
+
+        Schedules {
+            inner: due.into_iter(),
+        }
+    }
+
+    /// Like [`TickScheduler::tick_limited`], but leaves any due tick whose
+    /// position satisfies `defer` pending instead of running it, mirroring the
+    /// `tickCheck` gate in `LevelTicks#sortContainersToTick`: a tick in a chunk
+    /// that is not ticking is not collected this tick and stays scheduled with
+    /// its original trigger tick, priority and order, so it runs on the first
+    /// later tick where `defer` no longer holds. Deferred ticks do not count
+    /// against `max_ticks`, exactly like vanilla skipping them at collection.
+    pub fn tick_limited_deferring(
+        &mut self,
+        max_ticks: usize,
+        mut defer: impl FnMut(BlockPos) -> bool,
+    ) -> Schedules<T> {
+        let mut due = self.collect_due();
+
+        // Stable-partition in place: ticks to run keep their sorted order at the
+        // front; deferred ticks move to the back. Their order there is immaterial
+        // because they keep their original fields and are re-sorted on the next
+        // tick, so a swap-based partition is safe and allocation-free.
+        let mut run_len = 0;
+        for i in 0..due.len() {
+            if !defer(due[i].pos) {
+                due.swap(run_len, i);
+                run_len += 1;
+            }
+        }
+        let deferred = due.split_off(run_len);
+
+        // Cap only the ticks actually dispatched; overflow stays pending too.
+        let overflow = if due.len() > max_ticks {
+            due.split_off(max_ticks)
+        } else {
+            Vec::new()
+        };
+
+        // Deferred and overflow ticks remain in `scheduled` and are processed
+        // first on the next tick (their trigger tick is <= the current one).
+        self.carry = deferred;
+        self.carry.extend(overflow);
+
+        for scheduled in &due {
+            self.scheduled
+                .remove(&(scheduled.pos, scheduled.value.clone()));
+        }
+
+        Schedules {
+            inner: due.into_iter(),
+        }
+    }
+
+    /// Advances one tick and returns every due tick in Minecraft's order
+    /// (trigger tick, then priority, then schedule order), without deciding
+    /// which of them actually run.
+    fn collect_due(&mut self) -> Vec<Scheduled<T>> {
         self.current_tick = self.current_tick.saturating_add(1);
         let current = self.current_tick;
 
@@ -125,21 +196,7 @@ impl<T: Ord + Clone> TickScheduler<T> {
                 .then_with(|| a.priority.cmp(&b.priority))
                 .then_with(|| a.sub_tick_order.cmp(&b.sub_tick_order))
         });
-
-        // Keep only up to `max_ticks`; the sorted rest stays in `carry` for the
-        // next tick instead of being re-inserted into a map.
-        if due.len() > max_ticks {
-            self.carry = due.split_off(max_ticks);
-        }
-
-        for scheduled in &due {
-            self.scheduled
-                .remove(&(scheduled.pos, scheduled.value.clone()));
-        }
-
-        Schedules {
-            inner: due.into_iter(),
-        }
+        due
     }
 
     /// Schedules `value` to tick after `ticks_after` game ticks.
@@ -299,6 +356,67 @@ mod tests {
 
         let due: Vec<_> = scheduler.tick().collect();
         assert_eq!(due.as_slice(), &[(pos, 1)]);
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn deferred_ticks_stay_pending_and_run_once_the_gate_opens() {
+        let mut scheduler = TickScheduler::new();
+        let lazy = BlockPos::new(0, 0, 0);
+        let ticking = BlockPos::new(1, 0, 0);
+
+        scheduler.schedule(1, TickPriority::Normal, lazy, 1);
+        scheduler.schedule(1, TickPriority::Normal, ticking, 2);
+
+        // The lazy position's tick is deferred; the other runs. The deferred
+        // tick stays scheduled with its original trigger tick.
+        let due: Vec<_> = scheduler
+            .tick_limited_deferring(usize::MAX, |pos| pos == lazy)
+            .collect();
+        assert_eq!(due.as_slice(), &[(ticking, 2)]);
+        assert!(scheduler.has_scheduled_tick(lazy, &1));
+
+        // Still deferred on the next tick, still pending.
+        let due: Vec<_> = scheduler
+            .tick_limited_deferring(usize::MAX, |pos| pos == lazy)
+            .collect();
+        assert!(due.is_empty());
+        assert!(scheduler.has_scheduled_tick(lazy, &1));
+
+        // Once the gate opens the deferred tick runs.
+        let due: Vec<_> = scheduler
+            .tick_limited_deferring(usize::MAX, |_| false)
+            .collect();
+        assert_eq!(due.as_slice(), &[(lazy, 1)]);
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn deferral_preserves_order_and_does_not_consume_the_cap() {
+        let mut scheduler = TickScheduler::new();
+        let lazy = BlockPos::new(0, 0, 0);
+        let a = BlockPos::new(1, 0, 0);
+        let b = BlockPos::new(2, 0, 0);
+
+        // `lazy` is due first but deferred; `a` and `b` are due the same tick.
+        scheduler.schedule(1, TickPriority::Normal, lazy, 1);
+        scheduler.schedule(1, TickPriority::Normal, a, 2);
+        scheduler.schedule(1, TickPriority::Normal, b, 3);
+
+        // Cap of 1 applies only to dispatched ticks: `a` runs, `b` overflows,
+        // and the deferred `lazy` does not use up the cap.
+        let due: Vec<_> = scheduler
+            .tick_limited_deferring(1, |pos| pos == lazy)
+            .collect();
+        assert_eq!(due.as_slice(), &[(a, 2)]);
+        assert!(scheduler.has_scheduled_tick(lazy, &1));
+        assert!(scheduler.has_scheduled_tick(b, &3));
+
+        // Next tick the deferred tick (earlier trigger) runs before the overflow.
+        let due: Vec<_> = scheduler
+            .tick_limited_deferring(usize::MAX, |_| false)
+            .collect();
+        assert_eq!(due.as_slice(), &[(lazy, 1), (b, 3)]);
         assert!(scheduler.is_empty());
     }
 
