@@ -48,9 +48,46 @@ enum NeighborUpdate {
     },
 }
 
+/// Ticking state of a loaded chunk, mirroring the observable split in vanilla's
+/// `FullChunkStatus`. A [`ChunkTicking::Lazy`] chunk is loaded and its blocks and
+/// block entities are accessible, but it runs no ticks — this is vanilla's
+/// `FULL` status (called `BORDER` before 1.21.2), the classic "lazy chunk". A
+/// [`ChunkTicking::Ticking`] chunk runs scheduled block ticks and block-entity
+/// ticks — vanilla's `BLOCK_TICKING`/`ENTITY_TICKING`, merged here because the
+/// crate has no entity system to distinguish them.
+///
+/// Vanilla derives this from ticket levels (`ChunkLevel#fullStatus`): a chunk
+/// within simulation distance ticks, one merely loaded (e.g. by `setBlock`
+/// reaching an unloaded chunk, which adds an `UNKNOWN` ticket at level 33) is
+/// lazy. There is no ticket/distance system here yet, so the state is set
+/// explicitly: the normal creation APIs load a ticking chunk and the `*_lazy`
+/// APIs / [`Cluster::demote_chunk`] load a lazy one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkTicking {
+    Lazy,
+    Ticking,
+}
+
+/// A loaded chunk plus its ticking state. The chunk is stored once and the state
+/// is a separate tag so promoting/demoting flips the tag in place rather than
+/// moving the ~192 KiB `Chunk<N>` between collections. Benchmarks against a
+/// two-map split and an `enum { Full(Chunk), Lazy(Chunk) }` showed the in-place
+/// tag is orders of magnitude faster for status churn and fastest for block
+/// lookups, since both alternatives copy the whole chunk on every transition.
+struct LoadedChunk<const N: usize> {
+    chunk: Chunk<N>,
+    ticking: ChunkTicking,
+}
+
+impl<const N: usize> LoadedChunk<N> {
+    fn new(chunk: Chunk<N>, ticking: ChunkTicking) -> Self {
+        Self { chunk, ticking }
+    }
+}
+
 pub struct Cluster<'block, const N: usize> {
     palette: Palette<'block, N>,
-    chunks: BTreeMap<ChunkPos, Chunk<N>>,
+    chunks: BTreeMap<ChunkPos, LoadedChunk<N>>,
     block_ticks: TickScheduler<BlockState>,
     /// `ServerLevelData#getGameTime`, advanced once per tick.
     game_time: u64,
@@ -135,19 +172,84 @@ impl<'block, const N: usize> Cluster<'block, N> {
     }
 
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk<N>> {
-        self.chunks.get(&pos)
+        self.chunks.get(&pos).map(|loaded| &loaded.chunk)
     }
 
     pub fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk<N>> {
-        self.chunks.get_mut(&pos)
+        self.chunks.get_mut(&pos).map(|loaded| &mut loaded.chunk)
     }
 
+    /// Loads a chunk for full simulation (block and block-entity ticks run),
+    /// creating it empty if absent. Equivalent to a chunk covered by a player
+    /// simulation-distance ticket in vanilla.
     pub fn get_or_create_chunk(&mut self, pos: ChunkPos) -> &mut Chunk<N> {
-        self.chunks.entry(pos).or_default()
+        self.get_or_create(pos, ChunkTicking::Ticking)
+    }
+
+    /// Loads a lazy chunk: its blocks and block entities are accessible, but no
+    /// ticks run until it is promoted with [`Cluster::promote_chunk`]. This is
+    /// vanilla's `FullChunkStatus::FULL` ("border"/lazy) state.
+    pub fn get_or_create_lazy_chunk(&mut self, pos: ChunkPos) -> &mut Chunk<N> {
+        self.get_or_create(pos, ChunkTicking::Lazy)
+    }
+
+    fn get_or_create(&mut self, pos: ChunkPos, ticking: ChunkTicking) -> &mut Chunk<N> {
+        &mut self
+            .chunks
+            .entry(pos)
+            .or_insert_with(|| LoadedChunk::new(Chunk::new(), ticking))
+            .chunk
     }
 
     pub fn insert_chunk(&mut self, pos: ChunkPos, chunk: Chunk<N>) -> Option<Chunk<N>> {
-        self.chunks.insert(pos, chunk)
+        self.chunks
+            .insert(pos, LoadedChunk::new(chunk, ChunkTicking::Ticking))
+            .map(|loaded| loaded.chunk)
+    }
+
+    /// Inserts a chunk as lazy; see [`Cluster::get_or_create_lazy_chunk`].
+    pub fn insert_lazy_chunk(&mut self, pos: ChunkPos, chunk: Chunk<N>) -> Option<Chunk<N>> {
+        self.chunks
+            .insert(pos, LoadedChunk::new(chunk, ChunkTicking::Lazy))
+            .map(|loaded| loaded.chunk)
+    }
+
+    /// The ticking state of the chunk at `pos`, or `None` when it is not loaded.
+    pub fn chunk_ticking(&self, pos: ChunkPos) -> Option<ChunkTicking> {
+        self.chunks.get(&pos).map(|loaded| loaded.ticking)
+    }
+
+    /// Whether the chunk at `pos` is loaded and ticking.
+    pub fn is_chunk_ticking(&self, pos: ChunkPos) -> bool {
+        self.chunk_ticking(pos) == Some(ChunkTicking::Ticking)
+    }
+
+    /// Promotes a lazy chunk to ticking, like a player moving into simulation
+    /// range. Returns `true` if the chunk was lazy and is now ticking. Pending
+    /// scheduled ticks that were deferred while it was lazy run on the next
+    /// tick, and its block entities resume ticking.
+    pub fn promote_chunk(&mut self, pos: ChunkPos) -> bool {
+        self.set_ticking(pos, ChunkTicking::Lazy, ChunkTicking::Ticking)
+    }
+
+    /// Demotes a ticking chunk to lazy, like a player leaving simulation range
+    /// while the chunk stays loaded. Returns `true` if the chunk was ticking and
+    /// is now lazy. Its blocks and block entities remain accessible; scheduled
+    /// ticks are deferred (not dropped) and block entities stop ticking until it
+    /// is promoted again.
+    pub fn demote_chunk(&mut self, pos: ChunkPos) -> bool {
+        self.set_ticking(pos, ChunkTicking::Ticking, ChunkTicking::Lazy)
+    }
+
+    fn set_ticking(&mut self, pos: ChunkPos, from: ChunkTicking, to: ChunkTicking) -> bool {
+        if let Some(loaded) = self.chunks.get_mut(&pos)
+            && loaded.ticking == from
+        {
+            loaded.ticking = to;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk<N>> {
@@ -168,21 +270,28 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 entity.set_removed();
             }
         }
-        self.chunks.remove(&pos)
+        self.chunks.remove(&pos).map(|loaded| loaded.chunk)
     }
 
-    /// Number of loaded chunks.
+    /// Number of loaded chunks (ticking and lazy).
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
 
     pub fn get_block_state(&self, pos: BlockPos) -> Option<BlockState> {
-        self.chunks.get(&pos.chunk_pos())?.get_block_state(pos)
+        self.chunks
+            .get(&pos.chunk_pos())?
+            .chunk
+            .get_block_state(pos)
     }
 
     /// Sets the block state and returns the previous state, or `None` when
     /// `pos.y()` is outside the chunk's vertical range. The containing chunk
-    /// is created on demand, like `Level#setBlock` loading its chunk.
+    /// is created on demand as a ticking chunk. (Vanilla's `Level#setBlock`
+    /// loads an unloaded chunk as *lazy* via an `UNKNOWN` ticket at level 33;
+    /// with no ticket system here, on-demand creation defaults to ticking so
+    /// edits simulate immediately. Use [`Cluster::get_or_create_lazy_chunk`] or
+    /// [`Cluster::demote_chunk`] to model a lazy chunk explicitly.)
     ///
     /// This is the raw storage write; it does not run block hooks or notify
     /// neighbors. Use [`Cluster::set_block`] for `Level#setBlock` semantics.
@@ -491,12 +600,12 @@ impl<'block, const N: usize> Cluster<'block, N> {
         false
     }
 
-    /// `ServerLevel#shouldTickBlocksAt`: whether the chunk containing `pos`
-    /// is loaded for block ticking. Every chunk in the cluster is a full
-    /// ticking chunk (there is no ticket/distance system yet), so this is
-    /// chunk presence.
+    /// `ServerLevel#shouldTickBlocksAt`: whether the chunk containing `pos` is
+    /// loaded and ticking. In 26.3 this is `DistanceManager#inBlockTickingRange`
+    /// (a simulation-distance ticket check); with no ticket system here it is
+    /// the chunk's explicit ticking state, so a lazy chunk does not tick.
     pub fn should_tick_blocks_at(&self, pos: BlockPos) -> bool {
-        self.chunks.contains_key(&pos.chunk_pos())
+        self.is_chunk_ticking(pos.chunk_pos())
     }
 
     /// Registers a block entity, combining `LevelChunk#addAndRegisterBlockEntity`
@@ -591,7 +700,21 @@ impl<'block, const N: usize> Cluster<'block, N> {
         // before ticking the chunk source, block events, entities and block
         // entities.
         self.game_time = self.game_time.saturating_add(1);
-        let schedules = self.block_ticks.tick_limited(MAX_SCHEDULED_TICKS_PER_TICK);
+        // `LevelTicks` gates collection on its `tickCheck`
+        // (`ServerLevel#isPositionTickingWithEntitiesLoaded`): a scheduled tick
+        // in a loaded-but-lazy chunk is not collected and stays pending, with
+        // its original trigger tick and order, until the chunk ticks. Defer
+        // exactly those ticks. Ticks in ticking chunks run; ticks whose chunk
+        // has been unloaded fall through to `tick_block`, which drops them as
+        // stale (vanilla unregisters the chunk's tick container on unload).
+        let chunks = &self.chunks;
+        let schedules =
+            self.block_ticks
+                .tick_limited_deferring(MAX_SCHEDULED_TICKS_PER_TICK, |pos| {
+                    chunks
+                        .get(&pos.chunk_pos())
+                        .is_some_and(|loaded| loaded.ticking == ChunkTicking::Lazy)
+                });
         for (pos, scheduled_state) in schedules {
             self.tick_block(pos, scheduled_state);
         }

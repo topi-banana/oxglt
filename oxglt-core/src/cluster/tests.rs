@@ -424,6 +424,201 @@ fn tick_receives_the_current_block_state_and_position() {
     assert_eq!(*seen.borrow(), [(pos, BlockState::new(9))]);
 }
 
+/// A block whose scheduled tick writes a marker block, so a test can observe
+/// that the tick ran without a shared static counter (tests run in parallel).
+struct MarkerTickBlock;
+const MARKER: BlockState = BlockState::new(99);
+const MARKER_POS: BlockPos = BlockPos::new(0, 64, 0);
+
+impl<const N: usize> Block<N> for MarkerTickBlock {
+    fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
+        args.cluster.set_block_state(MARKER_POS, MARKER);
+    }
+}
+
+fn marker_cluster<const N: usize>() -> Cluster<'static, N> {
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(1), &MarkerTickBlock);
+    Cluster::new(palette)
+}
+
+fn marker_ran<const N: usize>(cluster: &Cluster<'_, N>) -> bool {
+    cluster.get_block_state(MARKER_POS) == Some(MARKER)
+}
+
+#[test]
+fn lazy_chunks_defer_scheduled_ticks_until_promoted() {
+    let mut cluster = marker_cluster::<24>();
+    let chunk = ChunkPos::new(0, 0);
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.get_or_create_lazy_chunk(chunk);
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+    cluster.schedule_block_tick_normal(pos, BlockState::new(1), 1);
+
+    // Writing a block into a lazy chunk does not promote it.
+    assert_eq!(cluster.chunk_ticking(chunk), Some(ChunkTicking::Lazy));
+    assert!(!cluster.should_tick_blocks_at(pos));
+
+    // The tick is due but deferred: it stays pending and does not run.
+    for _ in 0..3 {
+        cluster.tick();
+        assert!(!marker_ran(&cluster));
+        assert!(cluster.has_scheduled_block_tick(pos, BlockState::new(1)));
+    }
+
+    // Promotion runs the deferred tick on the next tick.
+    assert!(cluster.promote_chunk(chunk));
+    assert!(cluster.should_tick_blocks_at(pos));
+    cluster.tick();
+    assert!(marker_ran(&cluster));
+    assert!(!cluster.has_scheduled_block_tick(pos, BlockState::new(1)));
+}
+
+#[test]
+fn lazy_chunks_keep_every_deferred_tick() {
+    let mut cluster = marker_cluster::<24>();
+    let chunk = ChunkPos::new(0, 0);
+    cluster.get_or_create_lazy_chunk(chunk);
+    // Two scheduled ticks in the same lazy chunk, both deferred.
+    let a = BlockPos::new(0, 0, 0);
+    let b = BlockPos::new(1, 0, 0);
+    cluster.set_block_state(a, BlockState::new(1)).unwrap();
+    cluster.set_block_state(b, BlockState::new(1)).unwrap();
+    cluster.schedule_block_tick_normal(a, BlockState::new(1), 1);
+    cluster.schedule_block_tick_normal(b, BlockState::new(1), 2);
+
+    cluster.tick();
+    cluster.tick();
+    assert!(cluster.has_scheduled_block_tick(a, BlockState::new(1)));
+    assert!(cluster.has_scheduled_block_tick(b, BlockState::new(1)));
+    assert!(!marker_ran(&cluster));
+
+    cluster.promote_chunk(chunk);
+    cluster.tick();
+    cluster.tick();
+    assert!(!cluster.has_scheduled_block_tick(a, BlockState::new(1)));
+    assert!(!cluster.has_scheduled_block_tick(b, BlockState::new(1)));
+    assert!(marker_ran(&cluster));
+}
+
+#[test]
+fn lazy_chunks_do_not_tick_block_entities_but_keep_them() {
+    let log = TickLog::default();
+    let pos = BlockPos::new(0, 0, 0);
+    let mut cluster = Cluster::<24>::default();
+    cluster.get_or_create_lazy_chunk(pos.chunk_pos());
+    cluster.add_block_entity(TestEntity::boxed(pos, 0, &log));
+
+    // The entity is queryable in a lazy chunk but does not tick.
+    cluster.tick();
+    cluster.tick();
+    assert!(log.borrow().is_empty());
+    assert!(cluster.get_block_entity(pos).is_some());
+
+    // Promotion resumes ticking on the next pass.
+    cluster.promote_chunk(pos.chunk_pos());
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1)]);
+}
+
+#[test]
+fn demoting_a_chunk_stops_and_defers_ticks_until_repromoted() {
+    let log = TickLog::default();
+    let pos = BlockPos::new(0, 0, 0);
+    let mut cluster = marker_cluster::<24>();
+    cluster.get_or_create_chunk(pos.chunk_pos());
+    cluster.add_block_entity(TestEntity::boxed(pos, 0, &log));
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+    cluster.schedule_block_tick_normal(pos, BlockState::new(1), 1);
+
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1)]);
+    assert!(marker_ran(&cluster));
+
+    // Demote: block entities stop ticking and a newly scheduled tick is deferred.
+    assert!(cluster.demote_chunk(pos.chunk_pos()));
+    assert!(!cluster.should_tick_blocks_at(pos));
+    cluster.schedule_block_tick_normal(BlockPos::new(2, 0, 0), BlockState::new(1), 1);
+    cluster
+        .set_block_state(BlockPos::new(2, 0, 0), BlockState::new(1))
+        .unwrap();
+    cluster.tick();
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1)]);
+    assert!(cluster.has_scheduled_block_tick(BlockPos::new(2, 0, 0), BlockState::new(1)));
+
+    // Re-promote: block entities and the deferred scheduled tick resume.
+    assert!(cluster.promote_chunk(pos.chunk_pos()));
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (0, 2)]);
+    assert!(!cluster.has_scheduled_block_tick(BlockPos::new(2, 0, 0), BlockState::new(1)));
+}
+
+#[test]
+fn lazy_chunks_still_allow_block_access_and_signal_queries() {
+    let mut cluster = Cluster::<24>::default();
+    let chunk = ChunkPos::new(0, 0);
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.get_or_create_lazy_chunk(chunk);
+
+    // Blocks are readable and writable in a lazy chunk.
+    assert_eq!(cluster.get_block_state(pos), Some(BlockState::AIR));
+    cluster.set_block_state(pos, BlockState::new(7)).unwrap();
+    assert_eq!(cluster.get_block_state(pos), Some(BlockState::new(7)));
+
+    // Neighbor/signal queries work (they read storage, not ticking state).
+    assert_eq!(cluster.get_best_neighbor_signal(pos), 0);
+    assert!(!cluster.should_tick_blocks_at(pos));
+    assert!(!cluster.is_chunk_ticking(chunk));
+    assert_eq!(cluster.chunk_ticking(chunk), Some(ChunkTicking::Lazy));
+}
+
+#[test]
+fn promote_and_demote_report_whether_they_changed_the_state() {
+    let mut cluster = Cluster::<24>::default();
+    let chunk = ChunkPos::new(3, -2);
+
+    // Absent chunk: neither transition does anything.
+    assert_eq!(cluster.chunk_ticking(chunk), None);
+    assert!(!cluster.is_chunk_ticking(chunk));
+    assert!(!cluster.promote_chunk(chunk));
+    assert!(!cluster.demote_chunk(chunk));
+
+    // Ticking chunk: promote is a no-op, demote flips it.
+    cluster.get_or_create_chunk(chunk);
+    assert_eq!(cluster.chunk_ticking(chunk), Some(ChunkTicking::Ticking));
+    assert!(!cluster.promote_chunk(chunk));
+    assert!(cluster.demote_chunk(chunk));
+    assert_eq!(cluster.chunk_ticking(chunk), Some(ChunkTicking::Lazy));
+
+    // Lazy chunk: demote is a no-op, promote flips it.
+    assert!(!cluster.demote_chunk(chunk));
+    assert!(cluster.promote_chunk(chunk));
+    assert_eq!(cluster.chunk_ticking(chunk), Some(ChunkTicking::Ticking));
+
+    // insert_lazy_chunk loads lazy; insert_chunk loads ticking.
+    let lazy = ChunkPos::new(4, 4);
+    cluster.insert_lazy_chunk(lazy, Chunk::new());
+    assert_eq!(cluster.chunk_ticking(lazy), Some(ChunkTicking::Lazy));
+    let full = ChunkPos::new(5, 5);
+    cluster.insert_chunk(full, Chunk::new());
+    assert_eq!(cluster.chunk_ticking(full), Some(ChunkTicking::Ticking));
+}
+
+#[test]
+fn unloading_a_lazy_chunk_removes_its_block_entities() {
+    let log = TickLog::default();
+    let pos = BlockPos::new(0, 0, 0);
+    let mut cluster = Cluster::<24>::default();
+    cluster.get_or_create_lazy_chunk(pos.chunk_pos());
+    cluster.add_block_entity(TestEntity::boxed(pos, 0, &log));
+
+    cluster.remove_chunk(pos.chunk_pos());
+    assert!(cluster.get_block_entity(pos).is_none());
+    cluster.tick();
+    assert!(log.borrow().is_empty());
+}
+
 #[test]
 fn an_invalid_block_state_skips_the_tick() {
     let log = TickLog::default();
