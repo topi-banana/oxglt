@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["oxglt-core", "oxglt-util", "oxglt-blocks", "oxglt-cli"]
+members = [
+    "oxglt-core",
+    "oxglt-util",
+    "oxglt-blocks",
+    "oxglt-cli",
+    "oxglt-cluster-gui-demo",
+]
 
 [workspace.package]
 version = "0.1.0"

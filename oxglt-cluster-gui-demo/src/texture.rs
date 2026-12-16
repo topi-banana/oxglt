@@ -1,0 +1,501 @@
+//! Decoded RGBA texture images and the built-in fallback art used when no
+//! resource pack is loaded (or when a pack does not override a texture).
+
+#[derive(Debug, Clone)]
+pub struct TextureImage {
+    pub width: u32,
+    pub height: u32,
+    /// Straight (un-premultiplied) RGBA8 pixels, row-major.
+    pub rgba: Vec<u8>,
+}
+
+impl TextureImage {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y.min(self.height - 1) * self.width + x.min(self.width - 1)) * 4) as usize;
+        [
+            self.rgba[i],
+            self.rgba[i + 1],
+            self.rgba[i + 2],
+            self.rgba[i + 3],
+        ]
+    }
+
+    /// Nearest-neighbor downscale, used only if an oversized pack texture
+    /// would not fit into the atlas.
+    pub fn downscale(&self, factor: u32) -> Self {
+        let width = (self.width / factor).max(1);
+        let height = (self.height / factor).max(1);
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let sx = (x * self.width / width).min(self.width - 1);
+                let sy = (y * self.height / height).min(self.height - 1);
+                let si = ((sy * self.width + sx) * 4) as usize;
+                let di = ((y * width + x) * 4) as usize;
+                rgba[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
+            }
+        }
+        Self::new(width, height, rgba)
+    }
+}
+
+fn hash2(x: u32, y: u32, seed: u32) -> u32 {
+    let mut h =
+        x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B) ^ seed.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^ (h >> 15)
+}
+
+fn blank(size: u32) -> TextureImage {
+    TextureImage::new(size, size, vec![0; (size * size * 4) as usize])
+}
+
+fn put(img: &mut TextureImage, x: u32, y: u32, c: [u8; 4]) {
+    if x >= img.width || y >= img.height {
+        return;
+    }
+    let i = ((y * img.width + x) * 4) as usize;
+    img.rgba[i..i + 4].copy_from_slice(&c);
+}
+
+fn fill_rect(img: &mut TextureImage, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) {
+    for y in y0..y1.min(img.height) {
+        for x in x0..x1.min(img.width) {
+            put(img, x, y, c);
+        }
+    }
+}
+
+fn scaled(img: &TextureImage, x: u32, y: u32) -> (u32, u32) {
+    (
+        (x * img.width / 16).min(img.width - 1),
+        (y * img.height / 16).min(img.height - 1),
+    )
+}
+
+fn set16(img: &mut TextureImage, x: u32, y: u32, c: [u8; 4]) {
+    if img.width == 16 && img.height == 16 {
+        put(img, x, y, c);
+    } else {
+        let (px, py) = scaled(img, x, y);
+        put(img, px, py, c);
+    }
+}
+
+fn set16_rect(img: &mut TextureImage, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            set16(img, x, y, c);
+        }
+    }
+}
+
+fn noisy(img: &mut TextureImage, base: [i16; 3], seed: u32) {
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let n = (hash2(x, y, seed) % 21) as i16 - 10;
+            let c = [
+                (base[0] + n).clamp(0, 255) as u8,
+                (base[1] + n).clamp(0, 255) as u8,
+                (base[2] + n).clamp(0, 255) as u8,
+                255,
+            ];
+            put(img, x, y, c);
+        }
+    }
+}
+
+/// Generates a 16x16 pixel-art stand-in for the given resource location
+/// (e.g. `minecraft:block/stone`). Unknown textures become a magenta checker.
+pub fn fallback_texture(resloc: &str) -> TextureImage {
+    let path = normalize_resloc(resloc);
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    match name {
+        "stone" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [128, 128, 128], 1);
+            for x in 0..16 {
+                for y in 0..16 {
+                    let h = hash2(x / 2, y / 2, 7) % 17;
+                    if h == 0 {
+                        put(&mut img, x, y, [104, 104, 104, 255]);
+                    }
+                }
+            }
+            img
+        }
+        "smooth_stone" | "smooth_stone_slab_side" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [162, 162, 162], 2);
+            for i in 0..16 {
+                put(&mut img, i, 0, [112, 112, 112, 255]);
+                put(&mut img, i, 15, [112, 112, 112, 255]);
+                put(&mut img, 0, i, [112, 112, 112, 255]);
+                put(&mut img, 15, i, [112, 112, 112, 255]);
+            }
+            img
+        }
+        "oak_planks" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let n = (hash2(x / 2, y, 11) % 17) as i16 - 8;
+                    let grain = if (x + y * 3) % 7 == 0 { -12 } else { 0 };
+                    put(
+                        &mut img,
+                        x,
+                        y,
+                        [
+                            (166 + n + grain).clamp(0, 255) as u8,
+                            (133 + n + grain).clamp(0, 255) as u8,
+                            (82 + n + grain).clamp(0, 255) as u8,
+                            255,
+                        ],
+                    );
+                }
+            }
+            for y in [3, 7, 11, 15] {
+                for x in 0..16 {
+                    put(&mut img, x, y, [112, 86, 50, 255]);
+                }
+            }
+            for row in 0..4 {
+                let sx = if row % 2 == 0 { 4 } else { 11 };
+                let y0 = row * 4;
+                for y in y0..(y0 + 3).min(16) {
+                    put(&mut img, sx, y, [112, 86, 50, 255]);
+                }
+            }
+            img
+        }
+        "bricks" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            fill_rect(&mut img, 0, 0, 16, 16, [170, 164, 154, 255]);
+            for row in 0..4u32 {
+                let y0 = row * 4;
+                let offset = if row % 2 == 0 { 0 } else { 4 };
+                for brick in 0..4u32 {
+                    let x0 = (brick * 8 + offset) % 16;
+                    for y in y0..(y0 + 3).min(16) {
+                        for dx in 0..7u32 {
+                            let x = (x0 + dx) % 16;
+                            let n = (hash2(x, y, 13) % 19) as i16 - 9;
+                            put(
+                                &mut img,
+                                x,
+                                y,
+                                [
+                                    (152 + n).clamp(0, 255) as u8,
+                                    (74 + n / 2).clamp(0, 255) as u8,
+                                    (58 + n / 2).clamp(0, 255) as u8,
+                                    255,
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+            img
+        }
+        "bedrock" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [72, 72, 74], 17);
+            for x in 0..16 {
+                for y in 0..16 {
+                    let h = hash2(x / 2, y / 2, 19) % 11;
+                    if h < 3 {
+                        let c = if h == 0 { 38 } else { 104 };
+                        put(&mut img, x, y, [c, c, c, 255]);
+                    }
+                }
+            }
+            img
+        }
+        "redstone" => {
+            // Vanilla item sprite for redstone dust (item/redstone.png).
+            let mut img = blank(16);
+            let pts = [
+                (5, 9),
+                (6, 9),
+                (7, 9),
+                (8, 9),
+                (9, 9),
+                (10, 9),
+                (4, 10),
+                (5, 10),
+                (6, 10),
+                (7, 10),
+                (8, 10),
+                (9, 10),
+                (10, 10),
+                (11, 10),
+                (4, 11),
+                (5, 11),
+                (6, 11),
+                (7, 11),
+                (8, 11),
+                (9, 11),
+                (10, 11),
+                (11, 11),
+                (5, 12),
+                (6, 12),
+                (7, 12),
+                (8, 12),
+                (9, 12),
+                (10, 12),
+                (6, 13),
+                (7, 13),
+                (8, 13),
+                (9, 13),
+                (7, 8),
+                (8, 8),
+            ];
+            for (i, (x, y)) in pts.iter().enumerate() {
+                let shade = match (i * 7) % 5 {
+                    0 => 210,
+                    1 => 70,
+                    2 => 150,
+                    3 => 44,
+                    _ => 110,
+                };
+                set16(&mut img, *x, *y, [shade, 12, 10, 255]);
+            }
+            for (x, y) in [(6, 10), (8, 11), (7, 12), (9, 10), (5, 11)] {
+                set16(&mut img, x, y, [255, 78, 52, 255]);
+            }
+            img
+        }
+        "redstone_torch" | "redstone_torch_off" => {
+            let on = name == "redstone_torch";
+            let mut img = blank(16);
+            // stick
+            set16_rect(&mut img, 7, 8, 9, 16, [116, 68, 42, 255]);
+            set16_rect(&mut img, 7, 9, 8, 15, [148, 92, 58, 255]);
+            if on {
+                set16_rect(&mut img, 6, 5, 10, 9, [176, 28, 22, 255]);
+                set16_rect(&mut img, 7, 5, 9, 8, [255, 86, 48, 255]);
+                set16(&mut img, 7, 6, [255, 214, 150, 255]);
+                set16(&mut img, 8, 6, [255, 160, 96, 255]);
+            } else {
+                set16_rect(&mut img, 7, 6, 9, 9, [92, 20, 18, 255]);
+                set16_rect(&mut img, 7, 7, 8, 9, [122, 34, 28, 255]);
+            }
+            img
+        }
+        "redstone_dust_dot" => {
+            let mut img = blank(16);
+            let pts = [
+                (6, 5),
+                (7, 5),
+                (8, 5),
+                (9, 5),
+                (5, 6),
+                (6, 6),
+                (7, 6),
+                (8, 6),
+                (9, 6),
+                (10, 6),
+                (5, 7),
+                (6, 7),
+                (7, 7),
+                (8, 7),
+                (9, 7),
+                (10, 7),
+                (5, 8),
+                (6, 8),
+                (7, 8),
+                (8, 8),
+                (9, 8),
+                (10, 8),
+                (6, 9),
+                (7, 9),
+                (8, 9),
+                (9, 9),
+                (6, 10),
+                (7, 10),
+                (8, 10),
+                (9, 10),
+                (7, 11),
+                (8, 11),
+            ];
+            for (i, (x, y)) in pts.iter().enumerate() {
+                let v = 190 + ((i * 37) % 60) as u8;
+                set16(&mut img, *x, *y, [v, v, v, 255]);
+            }
+            img
+        }
+        "redstone_dust_line0" | "redstone_dust_line1" => {
+            let mut img = blank(16);
+            for y in 0..16u32 {
+                let wiggle = match (y + if name.ends_with('1') { 3 } else { 0 }) % 5 {
+                    0 => 0,
+                    1 => 0,
+                    2 => 1,
+                    3 => 0,
+                    _ => 0,
+                };
+                for dx in 0..4u32 {
+                    if dx == 0 || dx == 3 {
+                        continue;
+                    }
+                    let v = 200 + ((y * 29 + dx * 17) % 50) as u8;
+                    set16(&mut img, 6 + wiggle + dx, y, [v, v, v, 255]);
+                }
+            }
+            img
+        }
+        "redstone_dust_overlay" => blank(16),
+        "repeater" | "repeater_on" | "comparator" | "comparator_on" => {
+            let on = name.ends_with("_on");
+            let comparator = name.starts_with("comparator");
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [158, 158, 158], 23);
+            for i in 0..16 {
+                put(&mut img, i, 0, [104, 104, 104, 255]);
+                put(&mut img, i, 15, [104, 104, 104, 255]);
+                put(&mut img, 0, i, [104, 104, 104, 255]);
+                put(&mut img, 15, i, [104, 104, 104, 255]);
+            }
+            let wire = if on {
+                [236, 38, 28, 255]
+            } else {
+                [86, 16, 14, 255]
+            };
+            if comparator {
+                // three input direction tracks and the front torch notch
+                for y in 2..12 {
+                    set16(&mut img, 7, y, wire);
+                    set16(&mut img, 8, y, wire);
+                }
+                set16_rect(&mut img, 4, 10, 6, 12, wire);
+                set16_rect(&mut img, 10, 10, 12, 12, wire);
+            } else {
+                for y in 2..14 {
+                    set16(&mut img, 7, y, wire);
+                    set16(&mut img, 8, y, wire);
+                }
+            }
+            let torch = if on {
+                [255, 120, 52, 255]
+            } else {
+                [104, 30, 26, 255]
+            };
+            set16_rect(&mut img, 6, 4, 10, 8, torch);
+            if !comparator {
+                set16_rect(&mut img, 6, 10, 10, 14, torch);
+            }
+            img
+        }
+        "observer_side" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [92, 94, 100], 31);
+            for i in 0..16 {
+                put(&mut img, i, 0, [48, 50, 55, 255]);
+                put(&mut img, i, 15, [48, 50, 55, 255]);
+                put(&mut img, 0, i, [48, 50, 55, 255]);
+                put(&mut img, 15, i, [48, 50, 55, 255]);
+            }
+            set16_rect(&mut img, 2, 2, 14, 3, [62, 65, 71, 255]);
+            set16_rect(&mut img, 2, 13, 14, 14, [62, 65, 71, 255]);
+            for (x, y) in [(2, 2), (13, 2), (2, 13), (13, 13)] {
+                set16(&mut img, x, y, [138, 142, 150, 255]);
+            }
+            img
+        }
+        "observer_top" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [82, 84, 90], 37);
+            for i in 0..16 {
+                put(&mut img, i, 0, [44, 46, 51, 255]);
+                put(&mut img, i, 15, [44, 46, 51, 255]);
+                put(&mut img, 0, i, [44, 46, 51, 255]);
+                put(&mut img, 15, i, [44, 46, 51, 255]);
+            }
+            set16_rect(&mut img, 4, 4, 12, 5, [116, 118, 126, 255]);
+            set16_rect(&mut img, 4, 11, 12, 12, [116, 118, 126, 255]);
+            set16_rect(&mut img, 4, 4, 5, 12, [116, 118, 126, 255]);
+            set16_rect(&mut img, 11, 4, 12, 12, [116, 118, 126, 255]);
+            set16_rect(&mut img, 7, 7, 9, 9, [40, 42, 46, 255]);
+            img
+        }
+        "observer_front" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [104, 106, 112], 41);
+            for i in 0..16 {
+                put(&mut img, i, 0, [50, 52, 57, 255]);
+                put(&mut img, i, 15, [50, 52, 57, 255]);
+                put(&mut img, 0, i, [50, 52, 57, 255]);
+                put(&mut img, 15, i, [50, 52, 57, 255]);
+            }
+            // the observer's "face": two recessed eyes
+            set16_rect(&mut img, 3, 4, 7, 8, [36, 38, 42, 255]);
+            set16_rect(&mut img, 9, 4, 13, 8, [36, 38, 42, 255]);
+            set16_rect(&mut img, 4, 5, 6, 7, [188, 48, 36, 255]);
+            set16_rect(&mut img, 10, 5, 12, 7, [188, 48, 36, 255]);
+            set16(&mut img, 4, 5, [255, 190, 110, 255]);
+            set16(&mut img, 10, 5, [255, 190, 110, 255]);
+            set16_rect(&mut img, 6, 11, 10, 12, [40, 42, 46, 255]);
+            img
+        }
+        "observer_back" | "observer_back_on" => {
+            let on = name.ends_with("_on");
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [88, 90, 96], 43);
+            for i in 0..16 {
+                put(&mut img, i, 0, [48, 50, 55, 255]);
+                put(&mut img, i, 15, [48, 50, 55, 255]);
+                put(&mut img, 0, i, [48, 50, 55, 255]);
+                put(&mut img, 15, i, [48, 50, 55, 255]);
+            }
+            let dot = if on {
+                [255, 86, 40, 255]
+            } else {
+                [92, 24, 22, 255]
+            };
+            set16_rect(&mut img, 5, 5, 11, 11, [44, 46, 50, 255]);
+            set16_rect(&mut img, 6, 6, 10, 10, dot);
+            if on {
+                set16_rect(&mut img, 7, 7, 9, 9, [255, 214, 140, 255]);
+            }
+            img
+        }
+        _ => missing_texture(),
+    }
+}
+
+pub fn missing_texture() -> TextureImage {
+    let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+    for y in 0..16 {
+        for x in 0..16 {
+            let c = if ((x / 4) + (y / 4)) % 2 == 0 {
+                [248, 0, 248, 255]
+            } else {
+                [24, 24, 24, 255]
+            };
+            put(&mut img, x, y, c);
+        }
+    }
+    img
+}
+
+/// `minecraft:block/stone` -> `block/stone`.
+pub fn normalize_resloc(resloc: &str) -> String {
+    let path = resloc
+        .strip_prefix("minecraft:")
+        .or_else(|| resloc.split_once(':').map(|(_, p)| p))
+        .unwrap_or(resloc);
+    path.trim_start_matches('/').to_string()
+}

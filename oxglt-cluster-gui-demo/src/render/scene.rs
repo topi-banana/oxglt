@@ -1,0 +1,976 @@
+//! Scene textures, baked models and the software-projected world renderer.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use eframe::egui::{self, Color32, Mesh, Painter, Rect, Shape, Vec2, pos2};
+
+use oxglt_blocks::redstone::wire::{WireState, is_wire, wire_power};
+use oxglt_core::cluster::Cluster;
+use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+
+use crate::{
+    blocks::{BlockKind, SECTIONS, is_opaque_cube},
+    resource_pack::ResourcePack,
+};
+
+use super::{
+    atlas::Atlas,
+    math::{Camera, Vec3, direction_vec, nearest_direction, rotate_y},
+    model::{
+        LocalFace, StateModel, WIRE_COMPONENT_MODELS, bake_model, required_model_names,
+        resolve_model, state_model,
+    },
+};
+
+#[derive(Debug, Clone)]
+pub struct BakedFace {
+    pub corners: [Vec3; 4],
+    pub uvs: [[f32; 2]; 4],
+    pub normal: Vec3,
+    pub tint_index: Option<u8>,
+    pub shade: bool,
+    pub cullface: Option<Direction>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BakedModel {
+    pub faces: Vec<BakedFace>,
+}
+
+/// Flat item textures used by hotbar / held-item icons (vanilla item sprites).
+pub const ICON_TEXTURES: [&str; 3] = [
+    "minecraft:item/redstone",
+    "minecraft:item/repeater",
+    "minecraft:item/comparator",
+];
+
+pub struct SceneTextures {
+    pub atlas: Atlas,
+    pub models: HashMap<String, BakedModel>,
+    pub wire_models: Vec<BakedModel>,
+    pub missing_models: Vec<String>,
+}
+
+impl SceneTextures {
+    pub fn build(ctx: &egui::Context, pack: Option<&ResourcePack>) -> Self {
+        let mut local_models: HashMap<String, Vec<LocalFace>> = HashMap::new();
+        let mut needed_textures = BTreeSet::new();
+        let mut missing_models = Vec::new();
+
+        for name in required_model_names() {
+            let Some(raw) = resolve_model(pack, &name) else {
+                missing_models.push(name);
+                continue;
+            };
+            let faces = bake_model(&raw);
+            for face in &faces {
+                needed_textures.insert(face.texture.clone());
+            }
+            local_models.insert(name, faces);
+        }
+        for sprite in ICON_TEXTURES {
+            needed_textures.insert(sprite.to_string());
+        }
+
+        let atlas = Atlas::build(ctx, pack, &needed_textures);
+
+        let mut models = HashMap::new();
+        for (name, local_faces) in &local_models {
+            models.insert(
+                name.clone(),
+                BakedModel {
+                    faces: remap_faces(local_faces, &atlas),
+                },
+            );
+        }
+
+        let mut components: [BakedModel; 6] = Default::default();
+        for (i, name) in WIRE_COMPONENT_MODELS.iter().enumerate() {
+            components[i] = models.get(*name).cloned().unwrap_or_default();
+        }
+        let mut wire_models = Vec::with_capacity(81);
+        for code in 0..81usize {
+            wire_models.push(combine_wire(&components, code));
+        }
+
+        Self {
+            atlas,
+            models,
+            wire_models,
+            missing_models,
+        }
+    }
+
+    pub fn model_faces(&self, model: &str) -> &[BakedFace] {
+        self.models
+            .get(model)
+            .map(|m| m.faces.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+fn remap_faces(local_faces: &[LocalFace], atlas: &Atlas) -> Vec<BakedFace> {
+    let fallback = atlas.sprites.get("minecraft:block/missingno");
+    let mut faces = Vec::with_capacity(local_faces.len());
+    for face in local_faces {
+        let Some(sprite) = atlas.sprites.get(&face.texture).or(fallback) else {
+            continue;
+        };
+        let mut uvs = [[0.0f32; 2]; 4];
+        for (i, uv) in face.uvs.iter().enumerate() {
+            uvs[i] = [
+                sprite.min.x + uv[0] * sprite.width(),
+                sprite.min.y + uv[1] * sprite.height(),
+            ];
+        }
+        faces.push(BakedFace {
+            corners: face.corners,
+            uvs,
+            normal: face.normal,
+            tint_index: face.tint_index,
+            shade: face.shade,
+            cullface: face.cullface,
+        });
+    }
+    faces
+}
+
+/// Ternary wire connection shape code matching `WireState::encode`'s side
+/// ordering: `(((north*3 + east)*3 + south)*3 + west)`.
+pub fn wire_shape_code(wire: WireState) -> usize {
+    let n = wire.north.index() as usize;
+    let e = wire.east.index() as usize;
+    let s = wire.south.index() as usize;
+    let w = wire.west.index() as usize;
+    ((n * 3 + e) * 3 + s) * 3 + w
+}
+
+fn rotate_face_y(face: &BakedFace, degrees: f32) -> BakedFace {
+    let center = Vec3::new(0.5, 0.5, 0.5);
+    let mut out = face.clone();
+    for corner in &mut out.corners {
+        *corner = rotate_y(*corner - center, degrees) + center;
+    }
+    out.normal = rotate_y(face.normal, degrees);
+    out.cullface = None;
+    out
+}
+
+fn combine_wire(components: &[BakedModel; 6], code: usize) -> BakedModel {
+    let w = code % 3;
+    let s = (code / 3) % 3;
+    let e = (code / 9) % 3;
+    let n = (code / 27) % 3;
+    let mut faces = Vec::new();
+    let adjacent_corner =
+        (n > 0 && e > 0) || (e > 0 && s > 0) || (s > 0 && w > 0) || (n > 0 && w > 0);
+    let all_none = n == 0 && e == 0 && s == 0 && w == 0;
+    if all_none || adjacent_corner {
+        faces.extend(components[0].faces.iter().cloned());
+    }
+    if n > 0 {
+        faces.extend(components[1].faces.iter().cloned());
+    }
+    if s > 0 {
+        faces.extend(components[2].faces.iter().cloned());
+    }
+    if e > 0 {
+        faces.extend(components[4].faces.iter().map(|f| rotate_face_y(f, 270.0)));
+    }
+    if w > 0 {
+        faces.extend(components[3].faces.iter().map(|f| rotate_face_y(f, 270.0)));
+    }
+    let up_component = &components[5].faces;
+    if n == 2 {
+        faces.extend(up_component.iter().cloned());
+    }
+    if e == 2 {
+        faces.extend(up_component.iter().map(|f| rotate_face_y(f, 90.0)));
+    }
+    if s == 2 {
+        faces.extend(up_component.iter().map(|f| rotate_face_y(f, 180.0)));
+    }
+    if w == 2 {
+        faces.extend(up_component.iter().map(|f| rotate_face_y(f, 270.0)));
+    }
+    BakedModel { faces }
+}
+
+/// Vanilla redstone dust tint for a power level `0..=15`.
+pub fn wire_power_color(power: u8) -> Color32 {
+    let power = power.min(15);
+    let f = power as f32 / 15.0;
+    let g = if power == 0 { 0.3 } else { f * 0.6 + 0.4 };
+    let h = (f * f * 0.7 - 0.5).clamp(0.0, 1.0);
+    let i = (f * f * 0.6 - 0.7).clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (g * 255.0).round() as u8,
+        (h * 255.0).round() as u8,
+        (i * 255.0).round() as u8,
+    )
+}
+
+fn shade_for_normal(normal: Vec3) -> f32 {
+    match nearest_direction(normal) {
+        Direction::Up => 1.0,
+        Direction::Down => 0.5,
+        Direction::North | Direction::South => 0.8,
+        Direction::East | Direction::West => 0.6,
+    }
+}
+
+fn tint_for_state(state: BlockState, face: &BakedFace) -> Color32 {
+    if face.tint_index.is_some() && is_wire(state) {
+        wire_power_color(wire_power(state))
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn face_color(state: BlockState, face: &BakedFace, normal: Vec3) -> Color32 {
+    let tint = tint_for_state(state, face);
+    let shade = if face.shade {
+        shade_for_normal(normal)
+    } else {
+        1.0
+    };
+    Color32::from_rgb(
+        (tint.r() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+        (tint.g() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+        (tint.b() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// A projected face ready to be sorted and drawn.
+struct RawFace {
+    corners: [Vec3; 4],
+    uvs: [[f32; 2]; 4],
+    color: Color32,
+    depth: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrawStats {
+    pub blocks: usize,
+    pub queued_faces: usize,
+    pub drawn_faces: usize,
+}
+
+/// Draws the sky and the world into `rect` with the given camera.
+pub fn draw_world(
+    painter: &Painter,
+    rect: Rect,
+    textures: &SceneTextures,
+    cluster: &Cluster<'static, SECTIONS>,
+    tracked: &HashSet<BlockPos>,
+    camera: Camera,
+) -> DrawStats {
+    draw_sky(painter, rect, camera);
+
+    let mut queued: Vec<RawFace> = Vec::new();
+    let mut stats = DrawStats::default();
+    let forward = camera.forward();
+
+    for &pos in tracked {
+        let Some(state) = cluster.get_block_state(pos) else {
+            continue;
+        };
+        if state == BlockState::AIR {
+            continue;
+        }
+        stats.blocks += 1;
+        let base = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
+
+        if is_wire(state) {
+            let wire = WireState::decode(state);
+            let code = wire_shape_code(wire);
+            if let Some(model) = textures.wire_models.get(code) {
+                for face in &model.faces {
+                    queue_face(
+                        &mut queued,
+                        face,
+                        state,
+                        base,
+                        Default::default(),
+                        cluster,
+                        pos,
+                        camera,
+                        forward,
+                    );
+                }
+            }
+            continue;
+        }
+
+        let Some(StateModel { model, rotation }) = state_model(state) else {
+            continue;
+        };
+        for face in textures.model_faces(&model) {
+            queue_face(
+                &mut queued,
+                face,
+                state,
+                base,
+                rotation,
+                cluster,
+                pos,
+                camera,
+                forward,
+            );
+        }
+    }
+
+    queued.sort_by(|a, b| {
+        b.depth
+            .partial_cmp(&a.depth)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
+    let mut mesh = Mesh::with_texture(textures.atlas.handle.id());
+    mesh.reserve_triangles(queued.len() * 2);
+    mesh.reserve_vertices(queued.len() * 4);
+
+    for face in &queued {
+        if add_projected_face(&mut mesh, rect, focal, camera, face) {
+            stats.drawn_faces += 1;
+        }
+    }
+    stats.queued_faces = queued.len();
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+    stats
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_face(
+    queued: &mut Vec<RawFace>,
+    face: &BakedFace,
+    state: BlockState,
+    base: Vec3,
+    rotation: super::math::ModelRotation,
+    cluster: &Cluster<'static, SECTIONS>,
+    pos: BlockPos,
+    camera: Camera,
+    forward: Vec3,
+) {
+    let rot_normal = rotation.apply_dir(face.normal).normalized();
+    let world_normal = nearest_direction(rot_normal);
+    let neighbor_pos = pos.relative(world_normal);
+    let neighbor_state = cluster
+        .get_block_state(neighbor_pos)
+        .unwrap_or(BlockState::AIR);
+    let neighbor_opaque = is_opaque_cube(neighbor_state);
+
+    if neighbor_opaque {
+        let cull_dir = face
+            .cullface
+            .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
+        if cull_dir == Some(world_normal) {
+            return;
+        }
+        // Boundary fallback: any face lying on the outer block boundary is
+        // hidden by an opaque neighbor even when a pack model omitted cullface.
+        if face_on_boundary(face, rotation, world_normal) {
+            return;
+        }
+    }
+
+    let mut corners = [Vec3::ZERO; 4];
+    let mut center = Vec3::ZERO;
+    for (i, corner) in face.corners.iter().enumerate() {
+        let p = base + rotation.apply_point(*corner);
+        corners[i] = p;
+        center += p;
+    }
+    center = center * 0.25;
+
+    let to_camera = camera.pos - center;
+    if rot_normal.dot(to_camera) <= 0.0 {
+        return;
+    }
+    let depth = (center - camera.pos).length_squared();
+    let _ = forward;
+    let color = face_color(state, face, rot_normal);
+    queued.push(RawFace {
+        corners,
+        uvs: face.uvs,
+        color,
+        depth,
+    });
+}
+
+fn face_on_boundary(
+    face: &BakedFace,
+    rotation: super::math::ModelRotation,
+    normal: Direction,
+) -> bool {
+    let rotated: [Vec3; 4] = std::array::from_fn(|i| rotation.apply_point(face.corners[i]));
+    let eps = 1e-3;
+    match normal {
+        Direction::Up => rotated.iter().all(|p| (p.y - 1.0).abs() < eps),
+        Direction::Down => rotated.iter().all(|p| p.y.abs() < eps),
+        Direction::East => rotated.iter().all(|p| (p.x - 1.0).abs() < eps),
+        Direction::West => rotated.iter().all(|p| p.x.abs() < eps),
+        Direction::South => rotated.iter().all(|p| (p.z - 1.0).abs() < eps),
+        Direction::North => rotated.iter().all(|p| p.z.abs() < eps),
+    }
+}
+
+const NEAR_PLANE: f32 = 0.05;
+
+#[derive(Clone, Copy)]
+struct ClipVertex {
+    view: Vec3,
+    uv: [f32; 2],
+    color: Color32,
+}
+
+fn add_projected_face(
+    mesh: &mut Mesh,
+    rect: Rect,
+    focal: f32,
+    camera: Camera,
+    face: &RawFace,
+) -> bool {
+    let mut input = [ClipVertex {
+        view: Vec3::ZERO,
+        uv: [0.0, 0.0],
+        color: face.color,
+    }; 4];
+    for i in 0..4 {
+        input[i] = ClipVertex {
+            view: camera.to_view(face.corners[i]),
+            uv: face.uvs[i],
+            color: face.color,
+        };
+    }
+
+    let mut output = [ClipVertex {
+        view: Vec3::ZERO,
+        uv: [0.0, 0.0],
+        color: face.color,
+    }; 8];
+    let mut out_len = 0usize;
+    for i in 0..4 {
+        let a = input[i];
+        let b = input[(i + 1) % 4];
+        let a_in = a.view.z >= NEAR_PLANE;
+        let b_in = b.view.z >= NEAR_PLANE;
+        if a_in {
+            output[out_len] = a;
+            out_len += 1;
+        }
+        if a_in != b_in {
+            let t = (NEAR_PLANE - a.view.z) / (b.view.z - a.view.z);
+            let view = a.view + (b.view - a.view) * t;
+            let uv = [
+                a.uv[0] + (b.uv[0] - a.uv[0]) * t,
+                a.uv[1] + (b.uv[1] - a.uv[1]) * t,
+            ];
+            if out_len < output.len() {
+                output[out_len] = ClipVertex {
+                    view,
+                    uv,
+                    color: a.color,
+                };
+                out_len += 1;
+            }
+        }
+    }
+    if out_len < 3 {
+        return false;
+    }
+
+    let center = rect.center();
+    let base_index = mesh.vertices.len() as u32;
+    for vertex in &output[..out_len] {
+        let z = vertex.view.z.max(NEAR_PLANE);
+        let screen = pos2(
+            center.x + vertex.view.x / z * focal,
+            center.y - vertex.view.y / z * focal,
+        );
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: screen,
+            uv: pos2(vertex.uv[0], vertex.uv[1]),
+            color: vertex.color,
+        });
+    }
+    for i in 1..(out_len as u32 - 1) {
+        mesh.indices
+            .extend_from_slice(&[base_index, base_index + i, base_index + i + 1]);
+    }
+    true
+}
+
+fn draw_sky(painter: &Painter, rect: Rect, camera: Camera) {
+    let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
+    let horizon = (rect.center().y + camera.pitch.tan() * focal)
+        .clamp(rect.top() - rect.height(), rect.bottom() + rect.height());
+
+    let zenith = Color32::from_rgb(70, 125, 235);
+    let horizon_color = Color32::from_rgb(176, 205, 255);
+    let void_bottom = Color32::from_rgb(32, 36, 46);
+
+    let mut mesh = Mesh::default();
+    let top = rect.top();
+    let bottom = rect.bottom();
+    // Upper sky band.
+    if horizon > top {
+        let h = horizon.min(bottom);
+        add_vertical_gradient(&mut mesh, rect, top, h, zenith, horizon_color);
+    }
+    // Lower band (fog/void below the horizon).
+    if horizon < bottom {
+        let h = horizon.max(top);
+        add_vertical_gradient(&mut mesh, rect, h, bottom, horizon_color, void_bottom);
+    }
+    if horizon <= top {
+        add_vertical_gradient(&mut mesh, rect, top, bottom, horizon_color, void_bottom);
+    }
+    if horizon >= bottom {
+        add_vertical_gradient(&mut mesh, rect, top, bottom, zenith, horizon_color);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+fn add_vertical_gradient(
+    mesh: &mut Mesh,
+    rect: Rect,
+    y_top: f32,
+    y_bottom: f32,
+    top_color: Color32,
+    bottom_color: Color32,
+) {
+    if y_bottom <= y_top {
+        return;
+    }
+    let idx = mesh.vertices.len() as u32;
+    mesh.colored_vertex(pos2(rect.left(), y_top), top_color);
+    mesh.colored_vertex(pos2(rect.right(), y_top), top_color);
+    mesh.colored_vertex(pos2(rect.right(), y_bottom), bottom_color);
+    mesh.colored_vertex(pos2(rect.left(), y_bottom), bottom_color);
+    mesh.indices
+        .extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
+}
+
+// -- Item icons and held item ------------------------------------------------
+
+/// Flat item sprite resource location for non-cube items, matching vanilla's
+/// `item/generated` models.
+fn item_sprite_key(kind: BlockKind) -> Option<&'static str> {
+    match kind {
+        BlockKind::Wire => Some("minecraft:item/redstone"),
+        BlockKind::Torch | BlockKind::WallTorch => Some("minecraft:block/redstone_torch"),
+        BlockKind::Repeater => Some("minecraft:item/repeater"),
+        BlockKind::Comparator => Some("minecraft:item/comparator"),
+        BlockKind::Stone | BlockKind::OakPlanks | BlockKind::Bricks | BlockKind::Observer => None,
+    }
+}
+
+/// Draws an icon of the selected item inside `rect`.
+pub fn paint_item_icon(painter: &Painter, rect: Rect, textures: &SceneTextures, kind: BlockKind) {
+    if let Some(key) = item_sprite_key(kind)
+        && let Some(sprite) = textures.atlas.sprites.get(key)
+    {
+        paint_sprite_quad(
+            painter,
+            rect,
+            textures.atlas.handle.id(),
+            *sprite,
+            0.0,
+            Color32::WHITE,
+        );
+        return;
+    }
+    let model_name = format!("block/{}", kind.icon_model());
+    let faces: &[BakedFace] = if kind == BlockKind::Wire {
+        textures
+            .wire_models
+            .first()
+            .map(|m| m.faces.as_slice())
+            .unwrap_or(&[])
+    } else {
+        textures.model_faces(&model_name)
+    };
+    let power = if kind == BlockKind::Wire { 15 } else { 0 };
+    paint_iso_faces(
+        painter,
+        rect,
+        textures.atlas.handle.id(),
+        faces,
+        power,
+        Vec3::new(1.0, 1.0, 1.0),
+    );
+}
+
+/// Draws the first-person held item in the bottom-right corner.
+pub fn paint_held_item(
+    painter: &Painter,
+    rect: Rect,
+    textures: &SceneTextures,
+    kind: BlockKind,
+    bob: f32,
+) {
+    if let Some(key) = item_sprite_key(kind)
+        && let Some(sprite) = textures.atlas.sprites.get(key)
+    {
+        let rotated_rect = rect.shrink2(Vec2::new(rect.width() * 0.12, rect.height() * 0.08));
+        paint_sprite_quad(
+            painter,
+            rotated_rect,
+            textures.atlas.handle.id(),
+            *sprite,
+            -0.28 + bob * 0.02,
+            Color32::WHITE,
+        );
+        return;
+    }
+    let model_name = format!("block/{}", kind.icon_model());
+    let faces: &[BakedFace] = if kind == BlockKind::Wire {
+        textures
+            .wire_models
+            .first()
+            .map(|m| m.faces.as_slice())
+            .unwrap_or(&[])
+    } else {
+        textures.model_faces(&model_name)
+    };
+    let power = if kind == BlockKind::Wire { 15 } else { 0 };
+    let view_dir = Vec3::new(1.15, 0.85 + bob * 0.08, 0.7);
+    paint_iso_faces(
+        painter,
+        rect,
+        textures.atlas.handle.id(),
+        faces,
+        power,
+        view_dir,
+    );
+}
+
+/// Paints a single atlas sprite as a (optionally rotated) textured quad.
+fn paint_sprite_quad(
+    painter: &Painter,
+    rect: Rect,
+    texture_id: egui::TextureId,
+    sprite: Rect,
+    angle: f32,
+    color: Color32,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let side = rect.width().min(rect.height());
+    let center = rect.center();
+    let half = side * 0.5;
+    let (s, c) = angle.sin_cos();
+    let rotate = |p: Vec2| Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c);
+    let corners = [
+        center + rotate(Vec2::new(-half, -half)),
+        center + rotate(Vec2::new(half, -half)),
+        center + rotate(Vec2::new(half, half)),
+        center + rotate(Vec2::new(-half, half)),
+    ];
+    let uvs = [
+        sprite.left_top(),
+        sprite.right_top(),
+        sprite.right_bottom(),
+        sprite.left_bottom(),
+    ];
+    let mut mesh = Mesh::with_texture(texture_id);
+    for (corner, uv) in corners.iter().zip(uvs.iter()) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *corner,
+            uv: *uv,
+            color,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn paint_iso_faces(
+    painter: &Painter,
+    rect: Rect,
+    texture_id: egui::TextureId,
+    faces: &[BakedFace],
+    wire_power: u8,
+    view_dir: Vec3,
+) {
+    if faces.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let center = Vec3::new(0.5, 0.5, 0.5);
+    let dir_to_cam = view_dir.normalized();
+    let world_up = Vec3::UP;
+    // A camera looking from `dir_to_cam` toward the origin.
+    let forward = -dir_to_cam;
+    let right = forward.cross(world_up).normalized();
+    let up = right.cross(forward).normalized();
+
+    struct IconFace {
+        points: [Vec2; 4],
+        uvs: [[f32; 2]; 4],
+        color: Color32,
+        depth: f32,
+    }
+    let mut visible: Vec<IconFace> = Vec::new();
+    for face in faces {
+        let normal = face.normal.normalized();
+        if normal.dot(dir_to_cam) <= 0.001 {
+            continue;
+        }
+        let mut points = [Vec2::ZERO; 4];
+        let mut center_c = Vec3::ZERO;
+        for i in 0..4 {
+            let p = face.corners[i] - center;
+            let x = p.dot(right);
+            let y = p.dot(up);
+            points[i] = Vec2::new(x, -y);
+            center_c += p;
+        }
+        center_c = center_c * 0.25;
+        let tint = if face.tint_index.is_some() {
+            wire_power_color(wire_power)
+        } else {
+            Color32::WHITE
+        };
+        let shade = if face.shade {
+            shade_for_normal(face.normal)
+        } else {
+            1.0
+        };
+        let color = Color32::from_rgb(
+            (tint.r() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+            (tint.g() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+            (tint.b() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+        );
+        visible.push(IconFace {
+            points,
+            uvs: face.uvs,
+            color,
+            depth: center_c.dot(dir_to_cam),
+        });
+    }
+    if visible.is_empty() {
+        return;
+    }
+
+    let mut radius_x = 0.0f32;
+    let mut radius_y = 0.0f32;
+    for f in &visible {
+        for p in &f.points {
+            radius_x = radius_x.max(p.x.abs());
+            radius_y = radius_y.max(p.y.abs());
+        }
+    }
+    if radius_x <= 1e-5 || radius_y <= 1e-5 {
+        return;
+    }
+    let margin = 0.06f32;
+    let avail = rect.shrink2(Vec2::new(rect.width() * margin, rect.height() * margin));
+    let scale = (avail.width() / (radius_x * 2.0)).min(avail.height() / (radius_y * 2.0));
+    let center_screen = rect.center();
+
+    visible.sort_by(|a, b| {
+        a.depth
+            .partial_cmp(&b.depth)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut mesh = Mesh::with_texture(texture_id);
+    for f in &visible {
+        let base = mesh.vertices.len() as u32;
+        for i in 0..4 {
+            let screen = pos2(
+                center_screen.x + f.points[i].x * scale,
+                center_screen.y + f.points[i].y * scale,
+            );
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: screen,
+                uv: pos2(f.uvs[i][0], f.uvs[i][1]),
+                color: f.color,
+            });
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+// -- Selection outline -------------------------------------------------------
+
+/// Local-space selection box for a block state.
+fn selection_box(state: BlockState) -> ([f32; 3], [f32; 3]) {
+    use oxglt_blocks::redstone::{
+        comparator::is_comparator,
+        observer::is_observer,
+        repeater::is_repeater,
+        torch::is_torch,
+        wall_torch::{is_wall_torch, wall_torch_facing},
+    };
+    if is_wire(state) {
+        return ([0.0, 0.0, 0.0], [1.0, 0.0625, 1.0]);
+    }
+    if is_repeater(state) || is_comparator(state) {
+        return ([0.0, 0.0, 0.0], [1.0, 0.125, 1.0]);
+    }
+    if is_torch(state) {
+        return ([0.4375, 0.0, 0.4375], [0.5625, 0.625, 0.5625]);
+    }
+    if is_wall_torch(state) {
+        let facing = wall_torch_facing(state);
+        let (dx, dz) = (facing.normal().0 as f32, facing.normal().2 as f32);
+        let cx = 0.5 - dx * 0.33;
+        let cz = 0.5 - dz * 0.33;
+        return (
+            [
+                (cx - 0.13).clamp(0.0, 0.74),
+                0.15,
+                (cz - 0.13).clamp(0.0, 0.74),
+            ],
+            [
+                (cx + 0.13).clamp(0.26, 1.0),
+                0.85,
+                (cz + 0.13).clamp(0.26, 1.0),
+            ],
+        );
+    }
+    if is_observer(state) {
+        return ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    }
+    ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+}
+
+/// Draws the classic black block-selection outline, hiding edges behind the
+/// target cube and opaque neighbors (there is no depth buffer in egui meshes).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_block_outline(
+    painter: &Painter,
+    rect: Rect,
+    camera: Camera,
+    cluster: &Cluster<'static, SECTIONS>,
+    pos: BlockPos,
+    state: BlockState,
+    color: Color32,
+    width: f32,
+) {
+    let (min_l, max_l) = selection_box(state);
+    let eps = 0.0035;
+    let x0 = pos.x() as f32 + min_l[0] - eps;
+    let y0 = pos.y() as f32 + min_l[1] - eps;
+    let z0 = pos.z() as f32 + min_l[2] - eps;
+    let x1 = pos.x() as f32 + max_l[0] + eps;
+    let y1 = pos.y() as f32 + max_l[1] + eps;
+    let z1 = pos.z() as f32 + max_l[2] + eps;
+    let corners = [
+        Vec3::new(x0, y0, z0),
+        Vec3::new(x1, y0, z0),
+        Vec3::new(x1, y0, z1),
+        Vec3::new(x0, y0, z1),
+        Vec3::new(x0, y1, z0),
+        Vec3::new(x1, y1, z0),
+        Vec3::new(x1, y1, z1),
+        Vec3::new(x0, y1, z1),
+    ];
+    let touches_boundary = [
+        (min_l[1] <= 1e-4),       // down
+        (max_l[1] >= 1.0 - 1e-4), // up
+        (min_l[2] <= 1e-4),       // north
+        (max_l[2] >= 1.0 - 1e-4), // south
+        (min_l[0] <= 1e-4),       // west
+        (max_l[0] >= 1.0 - 1e-4), // east
+    ];
+    let mut face_visible = [false; 6];
+    for (idx, dir) in Direction::ALL.iter().enumerate() {
+        let dir = *dir;
+        let neighbor_pos = pos.relative(dir);
+        let neighbor_state = cluster
+            .get_block_state(neighbor_pos)
+            .unwrap_or(BlockState::AIR);
+        let occluded_by_neighbor = touches_boundary[idx] && is_opaque_cube(neighbor_state);
+        if occluded_by_neighbor {
+            continue;
+        }
+        // Face center in world space.
+        let center_local = Vec3::new(
+            (min_l[0] + max_l[0]) * 0.5,
+            (min_l[1] + max_l[1]) * 0.5,
+            (min_l[2] + max_l[2]) * 0.5,
+        );
+        let half = Vec3::new(
+            (max_l[0] - min_l[0]) * 0.5,
+            (max_l[1] - min_l[1]) * 0.5,
+            (max_l[2] - min_l[2]) * 0.5,
+        );
+        let n = direction_vec(dir);
+        let face_center_world = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32)
+            + center_local
+            + Vec3::new(n.x * half.x, n.y * half.y, n.z * half.z);
+        let front_facing = n.dot(camera.pos - face_center_world) > 0.0;
+        face_visible[idx] = front_facing;
+    }
+    // Directions indices in Direction::ALL order: Down, Up, North, South, West, East.
+    const DOWN: usize = 0;
+    const UP: usize = 1;
+    const NORTH: usize = 2;
+    const SOUTH: usize = 3;
+    const WEST: usize = 4;
+    const EAST: usize = 5;
+    let edges = [
+        (0, 1, DOWN, NORTH),
+        (1, 2, DOWN, EAST),
+        (2, 3, DOWN, SOUTH),
+        (3, 0, DOWN, WEST),
+        (4, 5, UP, NORTH),
+        (5, 6, UP, EAST),
+        (6, 7, UP, SOUTH),
+        (7, 4, UP, WEST),
+        (0, 4, NORTH, WEST),
+        (1, 5, NORTH, EAST),
+        (2, 6, SOUTH, EAST),
+        (3, 7, SOUTH, WEST),
+    ];
+    let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
+    let center = rect.center();
+    for (a, b, f1, f2) in edges {
+        if !face_visible[f1] && !face_visible[f2] {
+            continue;
+        }
+        let va = camera.to_view(corners[a]);
+        let vb = camera.to_view(corners[b]);
+        let Some((pa, pb)) = clip_segment_near(va, vb) else {
+            continue;
+        };
+        let sa = pos2(
+            center.x + pa.x / pa.z * focal,
+            center.y - pa.y / pa.z * focal,
+        );
+        let sb = pos2(
+            center.x + pb.x / pb.z * focal,
+            center.y - pb.y / pb.z * focal,
+        );
+        painter.line_segment([sa, sb], egui::Stroke::new(width, color));
+    }
+}
+
+fn clip_segment_near(a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
+    let a_in = a.z >= NEAR_PLANE;
+    let b_in = b.z >= NEAR_PLANE;
+    match (a_in, b_in) {
+        (false, false) => None,
+        (true, true) => Some((a, b)),
+        (true, false) => {
+            let t = (NEAR_PLANE - a.z) / (b.z - a.z);
+            Some((a, a + (b - a) * t))
+        }
+        (false, true) => {
+            let t = (NEAR_PLANE - a.z) / (b.z - a.z);
+            Some((a + (b - a) * t, b))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1199 @@
+//! Vanilla-compatible block model loading.
+//!
+//! Resource-pack model JSONs (`assets/minecraft/models/block/*.json`) are
+//! parsed with parent inheritance and element faces. Blocks the pack does not
+//! override fall back to built-in models mirroring the vanilla shapes and
+//! texture names, so ordinary texture-only resource packs work out of the box.
+
+use std::collections::HashMap;
+
+use oxglt_blocks::redstone::{
+    comparator::{comparator_facing, comparator_mode, comparator_powered, is_comparator},
+    observer::{is_observer, observer_facing, observer_powered},
+    repeater::{is_repeater, repeater_delay, repeater_facing, repeater_locked, repeater_powered},
+    torch::{is_torch, torch_lit},
+    wall_torch::{is_wall_torch, wall_torch_facing, wall_torch_lit},
+};
+use oxglt_util::{blockstate::BlockState, direction::Direction};
+use serde::Deserialize;
+
+use crate::{
+    blocks::{is_solid_state, solid_model_name},
+    resource_pack::ResourcePack,
+};
+
+use super::math::{ModelRotation, Vec3, direction_vec, rotate_x, rotate_y, rotate_z};
+
+#[derive(Debug, Clone)]
+pub struct RawElement {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub rotation: Option<ElementRotation>,
+    pub shade: bool,
+    pub faces: Vec<(Direction, RawFace)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ElementRotation {
+    pub origin: [f32; 3],
+    pub axis: char,
+    pub angle: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawFace {
+    pub uv: [f32; 4],
+    pub texture: String,
+    pub cullface: Option<Direction>,
+    pub rotation: u16,
+    pub tint_index: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawModel {
+    pub parent: Option<String>,
+    pub textures: HashMap<String, String>,
+    pub elements: Option<Vec<RawElement>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalFace {
+    /// Four corners in local block coordinates (0..1), ordered top-left,
+    /// top-right, bottom-right, bottom-left as seen from the face normal.
+    pub corners: [Vec3; 4],
+    /// Texture coordinates in `0..1` texture space.
+    pub uvs: [[f32; 2]; 4],
+    pub normal: Vec3,
+    pub texture: String,
+    pub tint_index: Option<u8>,
+    pub shade: bool,
+    pub cullface: Option<Direction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StateModel {
+    pub model: String,
+    pub rotation: ModelRotation,
+}
+
+// -- JSON model files -------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct JsonModel {
+    parent: Option<String>,
+    #[serde(default)]
+    textures: HashMap<String, String>,
+    elements: Option<Vec<JsonElement>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonElement {
+    from: [f32; 3],
+    to: [f32; 3],
+    rotation: Option<JsonRotation>,
+    #[serde(default = "default_true")]
+    shade: bool,
+    #[serde(default)]
+    faces: HashMap<String, JsonFace>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRotation {
+    origin: [f32; 3],
+    axis: String,
+    angle: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonFace {
+    uv: Option<[f32; 4]>,
+    texture: String,
+    cullface: Option<String>,
+    rotation: Option<f32>,
+    tintindex: Option<u8>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn direction_from_name(name: &str) -> Option<Direction> {
+    match name {
+        "down" => Some(Direction::Down),
+        "up" => Some(Direction::Up),
+        "north" => Some(Direction::North),
+        "south" => Some(Direction::South),
+        "west" => Some(Direction::West),
+        "east" => Some(Direction::East),
+        _ => None,
+    }
+}
+
+fn json_to_raw(model: JsonModel) -> RawModel {
+    let elements = model.elements.map(|elements| {
+        elements
+            .into_iter()
+            .map(|e| {
+                let mut faces: Vec<(Direction, RawFace)> = e
+                    .faces
+                    .into_iter()
+                    .filter_map(|(key, face)| {
+                        let dir = direction_from_name(&key)?;
+                        Some((
+                            dir,
+                            RawFace {
+                                uv: face.uv.unwrap_or([0.0, 0.0, 16.0, 16.0]),
+                                texture: face.texture,
+                                cullface: face.cullface.as_deref().and_then(direction_from_name),
+                                rotation: ((((face.rotation.unwrap_or(0.0) as i32) % 360 + 360)
+                                    % 360)
+                                    / 90
+                                    * 90) as u16,
+                                tint_index: face.tintindex,
+                            },
+                        ))
+                    })
+                    .collect();
+                faces.sort_by_key(|(d, _)| *d as u8);
+                RawElement {
+                    from: e.from,
+                    to: e.to,
+                    rotation: e.rotation.map(|r| ElementRotation {
+                        origin: r.origin,
+                        axis: r.axis.chars().next().unwrap_or('y'),
+                        angle: r.angle,
+                    }),
+                    shade: e.shade,
+                    faces,
+                }
+            })
+            .collect()
+    });
+    RawModel {
+        parent: model.parent,
+        textures: model.textures,
+        elements,
+    }
+}
+
+// -- Built-in vanilla models ------------------------------------------------
+
+fn rf(uv: [f32; 4], texture: &str, cullface: Option<Direction>) -> RawFace {
+    RawFace {
+        uv,
+        texture: texture.to_string(),
+        cullface,
+        rotation: 0,
+        tint_index: None,
+    }
+}
+
+fn cube_all_elements() -> Vec<RawElement> {
+    let mut faces = Vec::new();
+    for dir in Direction::ALL {
+        faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], "#all", Some(dir))));
+    }
+    vec![RawElement {
+        from: [0.0, 0.0, 0.0],
+        to: [16.0, 16.0, 16.0],
+        rotation: None,
+        shade: true,
+        faces,
+    }]
+}
+
+fn cube_all_model(texture: &str) -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert("all".to_string(), texture.to_string());
+    RawModel {
+        parent: Some("block/cube_all".to_string()),
+        textures,
+        elements: None,
+    }
+}
+
+fn observer_model(powered: bool) -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "top".to_string(),
+        "minecraft:block/observer_top".to_string(),
+    );
+    textures.insert(
+        "side".to_string(),
+        "minecraft:block/observer_side".to_string(),
+    );
+    textures.insert(
+        "front".to_string(),
+        "minecraft:block/observer_front".to_string(),
+    );
+    textures.insert(
+        "bottom".to_string(),
+        if powered {
+            "minecraft:block/observer_back_on".to_string()
+        } else {
+            "minecraft:block/observer_back".to_string()
+        },
+    );
+    let mut faces = Vec::new();
+    for dir in Direction::ALL {
+        let (texture, uv) = match dir {
+            Direction::Down => ("#top", [0.0, 0.0, 16.0, 16.0]),
+            Direction::Up => ("#top", [0.0, 16.0, 16.0, 0.0]),
+            Direction::North => ("#front", [0.0, 0.0, 16.0, 16.0]),
+            Direction::South => ("#bottom", [0.0, 0.0, 16.0, 16.0]),
+            Direction::West | Direction::East => ("#side", [0.0, 0.0, 16.0, 16.0]),
+        };
+        faces.push((dir, rf(uv, texture, Some(dir))));
+    }
+    faces.sort_by_key(|(d, _)| *d as u8);
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(vec![RawElement {
+            from: [0.0, 0.0, 0.0],
+            to: [16.0, 16.0, 16.0],
+            rotation: None,
+            shade: true,
+            faces,
+        }]),
+    }
+}
+
+fn template_torch() -> RawModel {
+    let faces1 = vec![
+        (Direction::Down, rf([7.0, 13.0, 9.0, 15.0], "#torch", None)),
+        (Direction::Up, rf([7.0, 6.0, 9.0, 8.0], "#torch", None)),
+    ];
+    let faces2 = vec![
+        (Direction::West, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+        (Direction::East, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+    ];
+    let faces3 = vec![
+        (Direction::North, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+        (Direction::South, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+    ];
+    RawModel {
+        parent: None,
+        textures: HashMap::new(),
+        elements: Some(vec![
+            RawElement {
+                from: [7.0, 0.0, 7.0],
+                to: [9.0, 10.0, 9.0],
+                rotation: None,
+                shade: false,
+                faces: faces1,
+            },
+            RawElement {
+                from: [7.0, 0.0, 0.0],
+                to: [9.0, 16.0, 16.0],
+                rotation: None,
+                shade: false,
+                faces: faces2,
+            },
+            RawElement {
+                from: [0.0, 0.0, 7.0],
+                to: [16.0, 16.0, 9.0],
+                rotation: None,
+                shade: false,
+                faces: faces3,
+            },
+        ]),
+    }
+}
+
+fn template_torch_wall() -> RawModel {
+    let rot = Some(ElementRotation {
+        origin: [0.0, 3.5, 8.0],
+        axis: 'z',
+        angle: -22.5,
+    });
+    let e1 = RawElement {
+        from: [-1.0, 3.5, 7.0],
+        to: [1.0, 13.5, 9.0],
+        rotation: rot.clone(),
+        shade: false,
+        faces: vec![
+            (Direction::Down, rf([7.0, 13.0, 9.0, 15.0], "#torch", None)),
+            (Direction::Up, rf([7.0, 6.0, 9.0, 8.0], "#torch", None)),
+        ],
+    };
+    let e2 = RawElement {
+        from: [-1.0, 3.5, 0.0],
+        to: [1.0, 19.5, 16.0],
+        rotation: rot.clone(),
+        shade: false,
+        faces: vec![
+            (Direction::West, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+            (Direction::East, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+        ],
+    };
+    let e3 = RawElement {
+        from: [-8.0, 3.5, 7.0],
+        to: [8.0, 19.5, 9.0],
+        rotation: rot,
+        shade: false,
+        faces: vec![
+            (Direction::North, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+            (Direction::South, rf([0.0, 0.0, 16.0, 16.0], "#torch", None)),
+        ],
+    };
+    RawModel {
+        parent: None,
+        textures: HashMap::new(),
+        elements: Some(vec![e1, e2, e3]),
+    }
+}
+
+fn cube_element_faces(
+    faces: &[Direction],
+    texture: &str,
+    uv_full: [f32; 4],
+) -> Vec<(Direction, RawFace)> {
+    faces
+        .iter()
+        .map(|&d| (d, rf(uv_full, texture, None)))
+        .collect()
+}
+
+fn slab_element(top: &str) -> RawElement {
+    let slab_faces = [
+        (
+            Direction::Down,
+            rf([0.0, 0.0, 16.0, 16.0], "#slab", Some(Direction::Down)),
+        ),
+        (Direction::Up, rf([0.0, 0.0, 16.0, 16.0], top, None)),
+        (
+            Direction::North,
+            rf([0.0, 14.0, 16.0, 16.0], "#slab", Some(Direction::North)),
+        ),
+        (
+            Direction::South,
+            rf([0.0, 14.0, 16.0, 16.0], "#slab", Some(Direction::South)),
+        ),
+        (
+            Direction::West,
+            rf([0.0, 14.0, 16.0, 16.0], "#slab", Some(Direction::West)),
+        ),
+        (
+            Direction::East,
+            rf([0.0, 14.0, 16.0, 16.0], "#slab", Some(Direction::East)),
+        ),
+    ];
+    RawElement {
+        from: [0.0, 0.0, 0.0],
+        to: [16.0, 2.0, 16.0],
+        rotation: None,
+        shade: true,
+        faces: slab_faces.to_vec(),
+    }
+}
+
+fn torch_uv_faces(texture: &str, width: f32) -> Vec<(Direction, RawFace)> {
+    let _ = width;
+    vec![
+        (Direction::Down, rf([7.0, 13.0, 9.0, 15.0], texture, None)),
+        (Direction::Up, rf([7.0, 6.0, 9.0, 8.0], texture, None)),
+        (Direction::North, rf([7.0, 6.0, 9.0, 11.0], texture, None)),
+        (Direction::South, rf([7.0, 6.0, 9.0, 11.0], texture, None)),
+        (Direction::West, rf([7.0, 6.0, 9.0, 11.0], texture, None)),
+        (Direction::East, rf([7.0, 6.0, 9.0, 11.0], texture, None)),
+    ]
+}
+
+fn repeater_model(delay: u8, powered: bool, locked: bool) -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "slab".to_string(),
+        "minecraft:block/smooth_stone".to_string(),
+    );
+    textures.insert(
+        "top".to_string(),
+        if powered {
+            "minecraft:block/repeater_on".to_string()
+        } else {
+            "minecraft:block/repeater".to_string()
+        },
+    );
+    textures.insert(
+        "unlit".to_string(),
+        "minecraft:block/redstone_torch_off".to_string(),
+    );
+    textures.insert(
+        "lit".to_string(),
+        "minecraft:block/redstone_torch".to_string(),
+    );
+    textures.insert("lock".to_string(), "minecraft:block/bedrock".to_string());
+
+    let mut elements = vec![slab_element("#top")];
+    let d = delay.clamp(1, 4) as f32;
+    let rear_z = 2.0 + (d - 1.0) * 2.0;
+    let front_z = 6.0 + (d - 1.0) * 2.0;
+    if locked {
+        let lock = RawElement {
+            from: [2.0, 2.0, 6.0],
+            to: [14.0, 4.0, 8.0],
+            rotation: None,
+            shade: true,
+            faces: cube_element_faces(
+                &[
+                    Direction::Down,
+                    Direction::Up,
+                    Direction::North,
+                    Direction::South,
+                    Direction::West,
+                    Direction::East,
+                ],
+                "#lock",
+                [2.0, 7.0, 14.0, 9.0],
+            ),
+        };
+        elements.push(lock);
+        let tex = if powered { "#lit" } else { "#unlit" };
+        elements.push(RawElement {
+            from: [7.0, 2.0, rear_z],
+            to: [9.0, 7.0, rear_z + 2.0],
+            rotation: None,
+            shade: true,
+            faces: torch_uv_faces(tex, 2.0),
+        });
+    } else {
+        let tex = if powered { "#lit" } else { "#unlit" };
+        let height = if powered { 8.0 } else { 7.0 };
+        elements.push(RawElement {
+            from: [7.0, 2.0, rear_z],
+            to: [9.0, height, rear_z + 2.0],
+            rotation: None,
+            shade: true,
+            faces: torch_uv_faces(tex, 2.0),
+        });
+        elements.push(RawElement {
+            from: [7.0, 2.0, front_z],
+            to: [9.0, height, front_z + 2.0],
+            rotation: None,
+            shade: true,
+            faces: torch_uv_faces(tex, 2.0),
+        });
+    }
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(elements),
+    }
+}
+
+fn comparator_model(subtract: bool, powered: bool) -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "slab".to_string(),
+        "minecraft:block/smooth_stone".to_string(),
+    );
+    textures.insert(
+        "top".to_string(),
+        if powered {
+            "minecraft:block/comparator_on".to_string()
+        } else {
+            "minecraft:block/comparator".to_string()
+        },
+    );
+    textures.insert(
+        "unlit".to_string(),
+        "minecraft:block/redstone_torch_off".to_string(),
+    );
+    textures.insert(
+        "lit".to_string(),
+        "minecraft:block/redstone_torch".to_string(),
+    );
+    let mut elements = vec![slab_element("#top")];
+    let side_tex = if powered { "#lit" } else { "#unlit" };
+    elements.push(RawElement {
+        from: [4.0, 2.0, 10.0],
+        to: [6.0, 7.0, 13.0],
+        rotation: None,
+        shade: true,
+        faces: torch_uv_faces(side_tex, 2.0),
+    });
+    elements.push(RawElement {
+        from: [10.0, 2.0, 10.0],
+        to: [12.0, 7.0, 13.0],
+        rotation: None,
+        shade: true,
+        faces: torch_uv_faces(side_tex, 2.0),
+    });
+    if subtract {
+        elements.push(RawElement {
+            from: [7.0, 2.0, 1.0],
+            to: [9.0, 6.0, 5.0],
+            rotation: None,
+            shade: true,
+            faces: torch_uv_faces("#lit", 2.0),
+        });
+    } else {
+        elements.push(RawElement {
+            from: [7.0, 2.0, 2.0],
+            to: [9.0, 4.0, 4.0],
+            rotation: None,
+            shade: true,
+            faces: torch_uv_faces("#unlit", 2.0),
+        });
+    }
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(elements),
+    }
+}
+
+fn wire_flat_element(
+    from: [f32; 3],
+    to: [f32; 3],
+    line: &str,
+    up_uv: [f32; 4],
+    down_uv: [f32; 4],
+) -> Vec<RawElement> {
+    let mut line_faces = vec![
+        (Direction::Up, {
+            let mut f = rf(up_uv, "#line", None);
+            f.tint_index = Some(0);
+            f
+        }),
+        (Direction::Down, {
+            let mut f = rf(down_uv, "#line", None);
+            f.tint_index = Some(0);
+            f
+        }),
+    ];
+    line_faces.sort_by_key(|(d, _)| *d as u8);
+    let mut overlay_faces = vec![
+        (Direction::Up, rf(up_uv, "#overlay", None)),
+        (Direction::Down, rf(down_uv, "#overlay", None)),
+    ];
+    overlay_faces.sort_by_key(|(d, _)| *d as u8);
+    let _ = line;
+    vec![
+        RawElement {
+            from,
+            to,
+            rotation: None,
+            shade: false,
+            faces: line_faces,
+        },
+        RawElement {
+            from,
+            to,
+            rotation: None,
+            shade: false,
+            faces: overlay_faces,
+        },
+    ]
+}
+
+fn wire_dot_model() -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "line".to_string(),
+        "minecraft:block/redstone_dust_dot".to_string(),
+    );
+    textures.insert(
+        "overlay".to_string(),
+        "minecraft:block/redstone_dust_overlay".to_string(),
+    );
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(wire_flat_element(
+            [0.0, 0.25, 0.0],
+            [16.0, 0.25, 16.0],
+            "",
+            [0.0, 0.0, 16.0, 16.0],
+            [0.0, 16.0, 16.0, 0.0],
+        )),
+    }
+}
+
+fn wire_side_model(alt: bool) -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "overlay".to_string(),
+        "minecraft:block/redstone_dust_overlay".to_string(),
+    );
+    let (from, to, up_uv, down_uv) = if alt {
+        (
+            [0.0, 0.25, 8.0],
+            [16.0, 0.25, 16.0],
+            [0.0, 8.0, 16.0, 16.0],
+            [0.0, 16.0, 16.0, 8.0],
+        )
+    } else {
+        (
+            [0.0, 0.25, 0.0],
+            [16.0, 0.25, 8.0],
+            [0.0, 0.0, 16.0, 8.0],
+            [0.0, 8.0, 16.0, 0.0],
+        )
+    };
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(wire_flat_element(from, to, "", up_uv, down_uv)),
+    }
+}
+
+fn wire_up_model() -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "line".to_string(),
+        "minecraft:block/redstone_dust_line0".to_string(),
+    );
+    textures.insert(
+        "overlay".to_string(),
+        "minecraft:block/redstone_dust_overlay".to_string(),
+    );
+    let mut line_faces = vec![
+        (Direction::South, {
+            let mut f = rf([0.0, 0.0, 16.0, 16.0], "#line", None);
+            f.tint_index = Some(0);
+            f
+        }),
+        (Direction::North, {
+            let mut f = rf([16.0, 0.0, 0.0, 16.0], "#line", None);
+            f.tint_index = Some(0);
+            f
+        }),
+    ];
+    line_faces.sort_by_key(|(d, _)| *d as u8);
+    let mut overlay_faces = vec![
+        (
+            Direction::South,
+            rf([0.0, 0.0, 16.0, 16.0], "#overlay", None),
+        ),
+        (
+            Direction::North,
+            rf([16.0, 0.0, 0.0, 16.0], "#overlay", None),
+        ),
+    ];
+    overlay_faces.sort_by_key(|(d, _)| *d as u8);
+    let from = [0.0, 0.0, 0.25];
+    let to = [16.0, 16.0, 0.25];
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(vec![
+            RawElement {
+                from,
+                to,
+                rotation: None,
+                shade: false,
+                faces: line_faces,
+            },
+            RawElement {
+                from,
+                to,
+                rotation: None,
+                shade: false,
+                faces: overlay_faces,
+            },
+        ]),
+    }
+}
+
+fn builtin_raw_model(name: &str) -> Option<RawModel> {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    match name {
+        "block/block" => Some(RawModel::default()),
+        "block/cube_all" => Some(RawModel {
+            parent: None,
+            textures: HashMap::new(),
+            elements: Some(cube_all_elements()),
+        }),
+        "block/stone" => Some(cube_all_model("minecraft:block/stone")),
+        "block/oak_planks" => Some(cube_all_model("minecraft:block/oak_planks")),
+        "block/bricks" => Some(cube_all_model("minecraft:block/bricks")),
+        "block/observer" => Some(observer_model(false)),
+        "block/observer_on" => Some(observer_model(true)),
+        "block/template_torch" => Some(template_torch()),
+        "block/template_torch_wall" => Some(template_torch_wall()),
+        "block/redstone_torch" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "torch".to_string(),
+                "minecraft:block/redstone_torch".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/template_torch".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/redstone_torch_off" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "torch".to_string(),
+                "minecraft:block/redstone_torch_off".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/template_torch".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/redstone_wall_torch" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "torch".to_string(),
+                "minecraft:block/redstone_torch".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/template_torch_wall".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/redstone_wall_torch_off" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "torch".to_string(),
+                "minecraft:block/redstone_torch_off".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/template_torch_wall".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/repeater_1tick" => Some(repeater_model(1, false, false)),
+        "block/repeater_1tick_on" => Some(repeater_model(1, true, false)),
+        "block/repeater_1tick_locked" => Some(repeater_model(1, false, true)),
+        "block/repeater_1tick_on_locked" => Some(repeater_model(1, true, true)),
+        "block/repeater_2tick" => Some(repeater_model(2, false, false)),
+        "block/repeater_2tick_on" => Some(repeater_model(2, true, false)),
+        "block/repeater_2tick_locked" => Some(repeater_model(2, false, true)),
+        "block/repeater_2tick_on_locked" => Some(repeater_model(2, true, true)),
+        "block/repeater_3tick" => Some(repeater_model(3, false, false)),
+        "block/repeater_3tick_on" => Some(repeater_model(3, true, false)),
+        "block/repeater_3tick_locked" => Some(repeater_model(3, false, true)),
+        "block/repeater_3tick_on_locked" => Some(repeater_model(3, true, true)),
+        "block/repeater_4tick" => Some(repeater_model(4, false, false)),
+        "block/repeater_4tick_on" => Some(repeater_model(4, true, false)),
+        "block/repeater_4tick_locked" => Some(repeater_model(4, false, true)),
+        "block/repeater_4tick_on_locked" => Some(repeater_model(4, true, true)),
+        "block/comparator" => Some(comparator_model(false, false)),
+        "block/comparator_on" => Some(comparator_model(false, true)),
+        "block/comparator_subtract" => Some(comparator_model(true, false)),
+        "block/comparator_on_subtract" => Some(comparator_model(true, true)),
+        "block/redstone_dust_dot" => Some(wire_dot_model()),
+        "block/redstone_dust_side" => Some(wire_side_model(false)),
+        "block/redstone_dust_side_alt" => Some(wire_side_model(true)),
+        "block/redstone_dust_side0" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "line".to_string(),
+                "minecraft:block/redstone_dust_line0".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/redstone_dust_side".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/redstone_dust_side_alt0" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "line".to_string(),
+                "minecraft:block/redstone_dust_line0".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/redstone_dust_side_alt".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/redstone_dust_side1" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "line".to_string(),
+                "minecraft:block/redstone_dust_line1".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/redstone_dust_side".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/redstone_dust_side_alt1" => {
+            let mut textures = HashMap::new();
+            textures.insert(
+                "line".to_string(),
+                "minecraft:block/redstone_dust_line1".to_string(),
+            );
+            Some(RawModel {
+                parent: Some("block/redstone_dust_side_alt".to_string()),
+                textures,
+                elements: None,
+            })
+        }
+        "block/redstone_dust_up" => Some(wire_up_model()),
+        _ => None,
+    }
+}
+
+// -- Resolution -------------------------------------------------------------
+
+fn normalize_model_name(name: &str) -> String {
+    let name = name
+        .strip_prefix("minecraft:")
+        .or_else(|| name.split_once(':').map(|(_, p)| p))
+        .unwrap_or(name);
+    let name = name.trim_start_matches('/');
+    if name.starts_with("block/") || name.starts_with("item/") || name.starts_with("builtin/") {
+        name.to_string()
+    } else {
+        format!("block/{name}")
+    }
+}
+
+fn load_pack_model(pack: &ResourcePack, name: &str) -> Option<RawModel> {
+    let text = pack.read_text(&format!("assets/minecraft/models/{name}.json"))?;
+    let json: JsonModel = serde_json::from_str(&text).ok()?;
+    Some(json_to_raw(json))
+}
+
+fn resolve_raw_inner(
+    pack: Option<&ResourcePack>,
+    name: &str,
+    visiting: &mut Vec<String>,
+) -> Option<RawModel> {
+    let name = normalize_model_name(name);
+    if visiting.iter().any(|n| n == &name) {
+        return None;
+    }
+    visiting.push(name.clone());
+    let raw = pack
+        .and_then(|p| load_pack_model(p, &name))
+        .or_else(|| builtin_raw_model(&name));
+    let result = match raw {
+        None => None,
+        Some(mut child) => {
+            if let Some(parent_name) = child.parent.clone() {
+                match resolve_raw_inner(pack, &parent_name, visiting) {
+                    Some(parent) => {
+                        let mut textures = parent.textures;
+                        textures.extend(child.textures);
+                        child.textures = textures;
+                        if child.elements.is_none() {
+                            child.elements = parent.elements;
+                        }
+                        child.parent = None;
+                        if child.elements.is_some() {
+                            Some(child)
+                        } else {
+                            None
+                        }
+                    }
+                    None => {
+                        if child.elements.is_some() {
+                            child.parent = None;
+                            Some(child)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else if child.elements.is_some() {
+                Some(child)
+            } else {
+                None
+            }
+        }
+    };
+    visiting.pop();
+    result
+}
+
+/// Resolves a model name (e.g. `block/stone`) from the pack, falling back to
+/// built-in vanilla-compatible models. Returns `None` if the model is unknown
+/// or malformed.
+pub fn resolve_model(pack: Option<&ResourcePack>, name: &str) -> Option<RawModel> {
+    resolve_raw_inner(pack, name, &mut Vec::new())
+        .or_else(|| resolve_raw_inner(None, name, &mut Vec::new()))
+}
+
+pub const WIRE_COMPONENT_MODELS: [&str; 6] = [
+    "block/redstone_dust_dot",
+    "block/redstone_dust_side0",
+    "block/redstone_dust_side_alt0",
+    "block/redstone_dust_side1",
+    "block/redstone_dust_side_alt1",
+    "block/redstone_dust_up",
+];
+
+/// All base models the scene needs (excluding the wire multipart combination,
+/// which is assembled from [`WIRE_COMPONENT_MODELS`]).
+pub fn required_model_names() -> Vec<String> {
+    let mut names = vec![
+        "block/stone".to_string(),
+        "block/oak_planks".to_string(),
+        "block/bricks".to_string(),
+        "block/observer".to_string(),
+        "block/observer_on".to_string(),
+        "block/redstone_torch".to_string(),
+        "block/redstone_torch_off".to_string(),
+        "block/redstone_wall_torch".to_string(),
+        "block/redstone_wall_torch_off".to_string(),
+        "block/comparator".to_string(),
+        "block/comparator_on".to_string(),
+        "block/comparator_subtract".to_string(),
+        "block/comparator_on_subtract".to_string(),
+    ];
+    for delay in 1..=4 {
+        names.push(format!("block/repeater_{delay}tick"));
+        names.push(format!("block/repeater_{delay}tick_on"));
+        names.push(format!("block/repeater_{delay}tick_locked"));
+        names.push(format!("block/repeater_{delay}tick_on_locked"));
+    }
+    for model in WIRE_COMPONENT_MODELS {
+        names.push(model.to_string());
+    }
+    names
+}
+
+/// Model name and block-state rotation for a block state. Returns `None` for
+/// air and redstone dust (which uses the multipart wire renderer).
+pub fn state_model(state: BlockState) -> Option<StateModel> {
+    if is_solid_state(state) {
+        return Some(StateModel {
+            model: format!("block/{}", solid_model_name(state)),
+            rotation: ModelRotation::NONE,
+        });
+    }
+    if is_torch(state) {
+        return Some(StateModel {
+            model: if torch_lit(state) {
+                "block/redstone_torch".to_string()
+            } else {
+                "block/redstone_torch_off".to_string()
+            },
+            rotation: ModelRotation::NONE,
+        });
+    }
+    if is_wall_torch(state) {
+        let y = match wall_torch_facing(state) {
+            oxglt_util::direction::Direction::East => 0.0,
+            oxglt_util::direction::Direction::South => 90.0,
+            oxglt_util::direction::Direction::West => 180.0,
+            _ => 270.0,
+        };
+        return Some(StateModel {
+            model: if wall_torch_lit(state) {
+                "block/redstone_wall_torch".to_string()
+            } else {
+                "block/redstone_wall_torch_off".to_string()
+            },
+            rotation: ModelRotation::new(0.0, y),
+        });
+    }
+    if is_repeater(state) {
+        let delay = repeater_delay(state);
+        let locked = repeater_locked(state);
+        let powered = repeater_powered(state);
+        let suffix = match (powered, locked) {
+            (false, false) => "",
+            (true, false) => "_on",
+            (false, true) => "_locked",
+            (true, true) => "_on_locked",
+        };
+        let y = match repeater_facing(state) {
+            oxglt_util::direction::Direction::South => 0.0,
+            oxglt_util::direction::Direction::West => 90.0,
+            oxglt_util::direction::Direction::North => 180.0,
+            _ => 270.0,
+        };
+        return Some(StateModel {
+            model: format!("block/repeater_{delay}tick{suffix}"),
+            rotation: ModelRotation::new(0.0, y),
+        });
+    }
+    if is_comparator(state) {
+        let subtract =
+            comparator_mode(state) == oxglt_blocks::redstone::comparator::ComparatorMode::Subtract;
+        let powered = comparator_powered(state);
+        let model = match (subtract, powered) {
+            (false, false) => "block/comparator",
+            (false, true) => "block/comparator_on",
+            (true, false) => "block/comparator_subtract",
+            (true, true) => "block/comparator_on_subtract",
+        };
+        let y = match comparator_facing(state) {
+            oxglt_util::direction::Direction::South => 0.0,
+            oxglt_util::direction::Direction::West => 90.0,
+            oxglt_util::direction::Direction::North => 180.0,
+            _ => 270.0,
+        };
+        return Some(StateModel {
+            model: model.to_string(),
+            rotation: ModelRotation::new(0.0, y),
+        });
+    }
+    if is_observer(state) {
+        let model = if observer_powered(state) {
+            "block/observer_on"
+        } else {
+            "block/observer"
+        };
+        let facing = observer_facing(state);
+        let rotation = match facing {
+            oxglt_util::direction::Direction::North => ModelRotation::new(0.0, 0.0),
+            oxglt_util::direction::Direction::East => ModelRotation::new(0.0, 90.0),
+            oxglt_util::direction::Direction::South => ModelRotation::new(0.0, 180.0),
+            oxglt_util::direction::Direction::West => ModelRotation::new(0.0, 270.0),
+            oxglt_util::direction::Direction::Up => ModelRotation::new(90.0, 0.0),
+            oxglt_util::direction::Direction::Down => ModelRotation::new(270.0, 0.0),
+        };
+        return Some(StateModel {
+            model: model.to_string(),
+            rotation,
+        });
+    }
+    None
+}
+
+// -- Baking -----------------------------------------------------------------
+
+fn resolve_texture_variable(textures: &HashMap<String, String>, texture_ref: &str) -> String {
+    let mut current = texture_ref.to_string();
+    for _ in 0..16 {
+        if let Some(var) = current.strip_prefix('#') {
+            match textures.get(var) {
+                Some(next) => current = next.clone(),
+                None => return "minecraft:block/missingno".to_string(),
+            }
+        } else {
+            break;
+        }
+    }
+    if current.contains(':') {
+        current
+    } else {
+        format!("minecraft:{current}")
+    }
+}
+
+fn build_corners(from: [f32; 3], to: [f32; 3], dir: Direction) -> [Vec3; 4] {
+    let x1 = from[0] / 16.0;
+    let y1 = from[1] / 16.0;
+    let z1 = from[2] / 16.0;
+    let x2 = to[0] / 16.0;
+    let y2 = to[1] / 16.0;
+    let z2 = to[2] / 16.0;
+    match dir {
+        Direction::North => [
+            Vec3::new(x2, y2, z1),
+            Vec3::new(x1, y2, z1),
+            Vec3::new(x1, y1, z1),
+            Vec3::new(x2, y1, z1),
+        ],
+        Direction::South => [
+            Vec3::new(x1, y2, z2),
+            Vec3::new(x2, y2, z2),
+            Vec3::new(x2, y1, z2),
+            Vec3::new(x1, y1, z2),
+        ],
+        Direction::East => [
+            Vec3::new(x2, y2, z2),
+            Vec3::new(x2, y2, z1),
+            Vec3::new(x2, y1, z1),
+            Vec3::new(x2, y1, z2),
+        ],
+        Direction::West => [
+            Vec3::new(x1, y2, z1),
+            Vec3::new(x1, y2, z2),
+            Vec3::new(x1, y1, z2),
+            Vec3::new(x1, y1, z1),
+        ],
+        Direction::Up => [
+            Vec3::new(x1, y2, z1),
+            Vec3::new(x2, y2, z1),
+            Vec3::new(x2, y2, z2),
+            Vec3::new(x1, y2, z2),
+        ],
+        Direction::Down => [
+            Vec3::new(x1, y1, z2),
+            Vec3::new(x2, y1, z2),
+            Vec3::new(x2, y1, z1),
+            Vec3::new(x1, y1, z1),
+        ],
+    }
+}
+
+fn rotate_uvs_cw(mut uvs: [[f32; 2]; 4], rotation: u16) -> [[f32; 2]; 4] {
+    let steps = ((rotation / 90) % 4) as usize;
+    for _ in 0..steps {
+        uvs = [uvs[3], uvs[0], uvs[1], uvs[2]];
+    }
+    uvs
+}
+
+fn rotate_point_around(p: Vec3, origin: Vec3, axis: char, angle: f32) -> Vec3 {
+    let rel = p - origin;
+    let rotated = match axis {
+        'x' | 'X' => rotate_x(rel, angle),
+        'z' | 'Z' => rotate_z(rel, angle),
+        _ => rotate_y(rel, angle),
+    };
+    rotated + origin
+}
+
+fn rotate_vec_axis(v: Vec3, axis: char, angle: f32) -> Vec3 {
+    match axis {
+        'x' | 'X' => rotate_x(v, angle),
+        'z' | 'Z' => rotate_z(v, angle),
+        _ => rotate_y(v, angle),
+    }
+}
+
+/// Converts a raw model into baked local faces with normalized 0..1 texture
+/// coordinates (remapped to atlas coordinates later).
+pub fn bake_model(raw: &RawModel) -> Vec<LocalFace> {
+    let mut out = Vec::new();
+    let Some(elements) = &raw.elements else {
+        return out;
+    };
+    for element in elements {
+        for (dir, face) in &element.faces {
+            let mut corners = build_corners(element.from, element.to, *dir);
+            let mut normal = direction_vec(*dir);
+            if let Some(rot) = &element.rotation {
+                let origin = Vec3::new(
+                    rot.origin[0] / 16.0,
+                    rot.origin[1] / 16.0,
+                    rot.origin[2] / 16.0,
+                );
+                for corner in &mut corners {
+                    *corner = rotate_point_around(*corner, origin, rot.axis, rot.angle);
+                }
+                normal = rotate_vec_axis(normal, rot.axis, rot.angle).normalized();
+            }
+            let [u1, v1, u2, v2] = face.uv;
+            let uvs = [
+                [u1 / 16.0, v1 / 16.0],
+                [u2 / 16.0, v1 / 16.0],
+                [u2 / 16.0, v2 / 16.0],
+                [u1 / 16.0, v2 / 16.0],
+            ];
+            let uvs = rotate_uvs_cw(uvs, face.rotation);
+            let texture = resolve_texture_variable(&raw.textures, &face.texture);
+            out.push(LocalFace {
+                corners,
+                uvs,
+                normal,
+                texture,
+                tint_index: face.tint_index,
+                shade: element.shade,
+                cullface: face.cullface,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;
