@@ -1,4 +1,5 @@
 use super::*;
+use oxglt_blocks::redstone::observer::observer_state;
 use oxglt_blocks::redstone::wire::WireState;
 use oxglt_blocks::redstone::{RedstoneSide, comparator::ComparatorMode, repeater::repeater_state};
 use oxglt_core::cluster::Cluster;
@@ -219,4 +220,96 @@ fn selection_boxes_match_block_shapes() {
     assert_eq!(selection_box(rep).1[1], 0.125);
     let _ = ComparatorMode::Compare;
     let _ = BlockState::AIR;
+}
+
+#[test]
+fn scene_textures_use_pack_blockstate_models_and_multipart_wire() {
+    use crate::render::atlas::TextureSource;
+
+    fn tiny_png(rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    let dir = std::env::temp_dir().join(format!("oxglt-scene-blockstate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = &dir;
+    std::fs::create_dir_all(root.join("assets/minecraft/blockstates")).unwrap();
+    std::fs::create_dir_all(root.join("assets/minecraft/models/block/custom")).unwrap();
+    std::fs::create_dir_all(root.join("assets/minecraft/textures/block/custom")).unwrap();
+    std::fs::write(
+        root.join("pack.mcmeta"),
+        r#"{"pack":{"pack_format":42,"description":"Blockstate Test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("assets/minecraft/blockstates/observer.json"),
+        r#"{"variants":{"facing=north,powered=true":{"model":"minecraft:block/custom/observer"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("assets/minecraft/blockstates/redstone_wire.json"),
+        r#"{"multipart":[
+            {"when":{"north":"none","east":"none","south":"none","west":"none"},"apply":{"model":"minecraft:block/custom/dot"}},
+            {"when":{"power":5},"apply":{"model":"minecraft:block/custom/power5"}}
+        ]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("assets/minecraft/models/block/custom/observer.json"),
+        r#"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"minecraft:block/custom/observer"}}}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("assets/minecraft/models/block/custom/dot.json"),
+        r#"{"elements":[{"from":[0,0.25,0],"to":[16,0.25,16],"faces":{"up":{"texture":"minecraft:block/custom/dot"}}}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("assets/minecraft/models/block/custom/power5.json"),
+        r#"{"elements":[{"from":[6,0.2,6],"to":[10,0.3,10],"faces":{"up":{"texture":"minecraft:block/custom/power5"}}}]}"#,
+    )
+    .unwrap();
+    for name in ["observer", "dot", "power5"] {
+        std::fs::write(
+            root.join(format!("assets/minecraft/textures/block/custom/{name}.png")),
+            tiny_png([10, 20, 30, 255]),
+        )
+        .unwrap();
+    }
+
+    let pack = crate::resource_pack::ResourcePack::open(root).unwrap();
+    let ctx = egui::Context::default();
+    let scene = SceneTextures::build(&ctx, Some(&pack));
+
+    let resolved = scene
+        .state_model(observer_state(Direction::North, true))
+        .unwrap();
+    assert_eq!(resolved.model, "block/custom/observer");
+    assert_eq!(scene.model_faces("block/custom/observer").len(), 1);
+    for key in [
+        "minecraft:block/custom/observer",
+        "minecraft:block/custom/dot",
+        "minecraft:block/custom/power5",
+    ] {
+        assert_eq!(
+            scene.atlas.sources.get(key),
+            Some(&TextureSource::Pack),
+            "{key}"
+        );
+    }
+    // all-none wire shape selects the custom dot model only.
+    assert_eq!(scene.wire_models[0].faces.len(), 1);
+    assert_eq!(scene.wire_power_models[5].faces.len(), 1);
+    assert!(scene.wire_power_models[4].faces.is_empty());
+    assert!(scene.missing_models.is_empty());
+
+    let _ = std::fs::remove_dir_all(root);
 }

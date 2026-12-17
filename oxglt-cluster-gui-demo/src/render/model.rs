@@ -8,17 +8,26 @@
 use std::collections::HashMap;
 
 use oxglt_blocks::redstone::{
-    comparator::{comparator_facing, comparator_mode, comparator_powered, is_comparator},
-    observer::{is_observer, observer_facing, observer_powered},
-    repeater::{is_repeater, repeater_delay, repeater_facing, repeater_locked, repeater_powered},
-    torch::{is_torch, torch_lit},
-    wall_torch::{is_wall_torch, wall_torch_facing, wall_torch_lit},
+    RedstoneSide,
+    comparator::{
+        ComparatorMode, comparator_facing, comparator_mode, comparator_powered, comparator_state,
+        is_comparator,
+    },
+    observer::{is_observer, observer_facing, observer_powered, observer_state},
+    repeater::{
+        is_repeater, repeater_delay, repeater_facing, repeater_locked, repeater_powered,
+        repeater_state,
+    },
+    torch::{is_torch, torch_lit, torch_state},
+    wall_torch::{is_wall_torch, wall_torch_facing, wall_torch_lit, wall_torch_state},
+    wire::{WireState, is_wire},
 };
 use oxglt_util::{blockstate::BlockState, direction::Direction};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{
-    blocks::{is_solid_state, solid_model_name},
+    blocks::{BRICKS, OAK_PLANKS, STONE, is_solid_state, solid_model_name},
     resource_pack::ResourcePack,
 };
 
@@ -70,10 +79,416 @@ pub struct LocalFace {
     pub cullface: Option<Direction>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StateModel {
     pub model: String,
     pub rotation: ModelRotation,
+}
+
+// -- Blockstate files -------------------------------------------------------
+
+const BLOCKSTATE_IDS: [&str; 9] = [
+    "stone",
+    "oak_planks",
+    "bricks",
+    "redstone_torch",
+    "redstone_wall_torch",
+    "repeater",
+    "comparator",
+    "observer",
+    "redstone_wire",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct PackBlockstates {
+    defs: HashMap<String, BlockstateDef>,
+}
+
+#[derive(Debug, Clone)]
+enum BlockstateDef {
+    Variants(HashMap<String, StateModel>),
+    Multipart(Vec<MultipartPart>),
+}
+
+#[derive(Debug, Clone)]
+struct MultipartPart {
+    when: Option<Condition>,
+    variants: Vec<StateModel>,
+}
+
+#[derive(Debug, Clone)]
+enum Condition {
+    Any(Vec<Condition>),
+    All(Vec<(String, Vec<String>)>),
+}
+
+impl PackBlockstates {
+    /// Loads blockstate JSONs for every block kind the demo renders.
+    pub fn load(pack: &ResourcePack) -> Self {
+        let mut defs = HashMap::new();
+        for id in BLOCKSTATE_IDS {
+            let path = format!("assets/minecraft/blockstates/{id}.json");
+            let Some(text) = pack.read_text(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if let Some(def) = parse_blockstate(&value) {
+                defs.insert(id.to_string(), def);
+            }
+        }
+        Self { defs }
+    }
+
+    fn resolve_variant(&self, state: BlockState) -> Option<StateModel> {
+        let (block, props) = state_block_properties(state)?;
+        let BlockstateDef::Variants(variants) = self.defs.get(block)? else {
+            return None;
+        };
+        let key = canonical_variant_key(&props);
+        variants.get(&key).cloned()
+    }
+
+    /// Resolves a state's model from the pack blockstate, falling back to the
+    /// built-in vanilla-compatible mapping.
+    pub fn resolve_state(&self, state: BlockState) -> Option<StateModel> {
+        self.resolve_variant(state).or_else(|| state_model(state))
+    }
+
+    pub fn has_wire_multipart(&self) -> bool {
+        matches!(
+            self.defs.get("redstone_wire"),
+            Some(BlockstateDef::Multipart(_))
+        )
+    }
+
+    /// All model names referenced by the pack's redstone wire multipart.
+    pub fn wire_model_names(&self) -> Vec<String> {
+        let Some(BlockstateDef::Multipart(parts)) = self.defs.get("redstone_wire") else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for part in parts {
+            for variant in &part.variants {
+                if !names.contains(&variant.model) {
+                    names.push(variant.model.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// Multipart variants selected for a wire side shape (no power overlay).
+    pub fn wire_shape_variants(
+        &self,
+        north: &str,
+        east: &str,
+        south: &str,
+        west: &str,
+    ) -> Vec<StateModel> {
+        let Some(BlockstateDef::Multipart(parts)) = self.defs.get("redstone_wire") else {
+            return Vec::new();
+        };
+        let props = HashMap::from([
+            ("north", north.to_string()),
+            ("east", east.to_string()),
+            ("south", south.to_string()),
+            ("west", west.to_string()),
+        ]);
+        let mut out = Vec::new();
+        for part in parts {
+            if part.when.as_ref().is_some_and(condition_uses_only_power) {
+                continue;
+            }
+            let matches = part
+                .when
+                .as_ref()
+                .is_none_or(|cond| condition_matches(cond, &props));
+            if matches {
+                out.extend(part.variants.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Multipart variants selected for a wire power-level overlay.
+    pub fn wire_power_variants(&self, power: u8) -> Vec<StateModel> {
+        let Some(BlockstateDef::Multipart(parts)) = self.defs.get("redstone_wire") else {
+            return Vec::new();
+        };
+        let props = HashMap::from([("power", power.to_string())]);
+        let mut out = Vec::new();
+        for part in parts {
+            if !part.when.as_ref().is_some_and(condition_uses_only_power) {
+                continue;
+            }
+            if part
+                .when
+                .as_ref()
+                .is_some_and(|cond| condition_matches(cond, &props))
+            {
+                out.extend(part.variants.iter().cloned());
+            }
+        }
+        out
+    }
+}
+
+fn parse_blockstate(value: &Value) -> Option<BlockstateDef> {
+    if let Some(variants) = value.get("variants").and_then(Value::as_object) {
+        let mut map = HashMap::new();
+        for (key, value) in variants {
+            let Some(model) = parse_variant_value(value) else {
+                continue;
+            };
+            map.insert(canonical_variant_key_str(key), model);
+        }
+        return Some(BlockstateDef::Variants(map));
+    }
+    if let Some(parts) = value.get("multipart").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for part in parts {
+            let when = part.get("when").map(parse_condition);
+            let Some(apply) = part.get("apply") else {
+                continue;
+            };
+            let variants = parse_variants_value(apply);
+            if variants.is_empty() {
+                continue;
+            }
+            out.push(MultipartPart { when, variants });
+        }
+        return Some(BlockstateDef::Multipart(out));
+    }
+    None
+}
+
+fn parse_variant_value(value: &Value) -> Option<StateModel> {
+    if let Some(array) = value.as_array() {
+        return array.first().and_then(parse_variant_value);
+    }
+    let model = normalize_model_name(value.get("model")?.as_str()?);
+    let x = value.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let y = value.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    // Minecraft blockstate X rotations use the opposite sign of our model
+    // rotation convention (e.g. facing=up uses x=270 in vanilla JSON but is
+    // represented as +90 here).
+    let x = (360.0 - x) % 360.0;
+    Some(StateModel {
+        model,
+        rotation: ModelRotation::new(x, y),
+    })
+}
+
+fn parse_variants_value(value: &Value) -> Vec<StateModel> {
+    if let Some(array) = value.as_array() {
+        let mut out = Vec::new();
+        for item in array {
+            if let Some(model) = parse_variant_value(item) {
+                out.push(model);
+            }
+        }
+        out
+    } else {
+        parse_variant_value(value).into_iter().collect()
+    }
+}
+
+fn parse_condition(value: &Value) -> Condition {
+    let Some(map) = value.as_object() else {
+        return Condition::All(Vec::new());
+    };
+    if let Some(alternatives) = map.get("OR").and_then(Value::as_array) {
+        return Condition::Any(alternatives.iter().map(parse_condition).collect());
+    }
+    let mut props = Vec::new();
+    for (key, value) in map {
+        let allowed = match value {
+            Value::String(s) => s.split('|').map(str::to_string).collect(),
+            Value::Number(n) => vec![n.to_string()],
+            Value::Bool(b) => vec![b.to_string()],
+            _ => Vec::new(),
+        };
+        props.push((key.clone(), allowed));
+    }
+    Condition::All(props)
+}
+
+fn condition_matches(condition: &Condition, props: &HashMap<&str, String>) -> bool {
+    match condition {
+        Condition::Any(alts) => alts.iter().any(|alt| condition_matches(alt, props)),
+        Condition::All(reqs) => reqs.iter().all(|(key, allowed)| {
+            props
+                .get(key.as_str())
+                .is_some_and(|value| allowed.iter().any(|a| a == value))
+        }),
+    }
+}
+
+fn condition_uses_only_power(condition: &Condition) -> bool {
+    match condition {
+        Condition::Any(alts) => !alts.is_empty() && alts.iter().all(condition_uses_only_power),
+        Condition::All(reqs) => !reqs.is_empty() && reqs.iter().all(|(key, _)| key == "power"),
+    }
+}
+
+fn canonical_variant_key(pairs: &[(String, String)]) -> String {
+    let mut pairs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_by_key(|(k, _)| *k);
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn canonical_variant_key_str(key: &str) -> String {
+    let mut pairs: Vec<(&str, &str)> = key
+        .split(',')
+        .filter_map(|part| part.trim().split_once('='))
+        .collect();
+    pairs.sort_by_key(|(k, _)| *k);
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn facing_name(direction: Direction) -> &'static str {
+    match direction {
+        Direction::North => "north",
+        Direction::South => "south",
+        Direction::West => "west",
+        Direction::East => "east",
+        Direction::Up => "up",
+        Direction::Down => "down",
+    }
+}
+
+fn wire_side_name(side: RedstoneSide) -> &'static str {
+    match side {
+        RedstoneSide::None => "none",
+        RedstoneSide::Side => "side",
+        RedstoneSide::Up => "up",
+    }
+}
+
+fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(String, String)>)> {
+    if is_solid_state(state) {
+        return Some((solid_model_name(state), Vec::new()));
+    }
+    if is_torch(state) {
+        return Some((
+            "redstone_torch",
+            vec![("lit".to_string(), torch_lit(state).to_string())],
+        ));
+    }
+    if is_wall_torch(state) {
+        return Some((
+            "redstone_wall_torch",
+            vec![
+                (
+                    "facing".to_string(),
+                    facing_name(wall_torch_facing(state)).to_string(),
+                ),
+                ("lit".to_string(), wall_torch_lit(state).to_string()),
+            ],
+        ));
+    }
+    if is_repeater(state) {
+        return Some((
+            "repeater",
+            vec![
+                ("delay".to_string(), repeater_delay(state).to_string()),
+                (
+                    "facing".to_string(),
+                    facing_name(repeater_facing(state)).to_string(),
+                ),
+                ("locked".to_string(), repeater_locked(state).to_string()),
+                ("powered".to_string(), repeater_powered(state).to_string()),
+            ],
+        ));
+    }
+    if is_comparator(state) {
+        let mode = match comparator_mode(state) {
+            ComparatorMode::Compare => "compare",
+            ComparatorMode::Subtract => "subtract",
+        };
+        return Some((
+            "comparator",
+            vec![
+                (
+                    "facing".to_string(),
+                    facing_name(comparator_facing(state)).to_string(),
+                ),
+                ("mode".to_string(), mode.to_string()),
+                ("powered".to_string(), comparator_powered(state).to_string()),
+            ],
+        ));
+    }
+    if is_observer(state) {
+        return Some((
+            "observer",
+            vec![
+                (
+                    "facing".to_string(),
+                    facing_name(observer_facing(state)).to_string(),
+                ),
+                ("powered".to_string(), observer_powered(state).to_string()),
+            ],
+        ));
+    }
+    if is_wire(state) {
+        let wire = WireState::decode(state);
+        return Some((
+            "redstone_wire",
+            vec![
+                ("north".to_string(), wire_side_name(wire.north).to_string()),
+                ("east".to_string(), wire_side_name(wire.east).to_string()),
+                ("south".to_string(), wire_side_name(wire.south).to_string()),
+                ("west".to_string(), wire_side_name(wire.west).to_string()),
+                ("power".to_string(), wire.power.to_string()),
+            ],
+        ));
+    }
+    None
+}
+
+/// Every non-wire block state the demo can render. Used to pre-bake each
+/// resolved model (including pack blockstate models).
+pub fn renderable_states() -> Vec<BlockState> {
+    let mut states = vec![STONE, OAK_PLANKS, BRICKS];
+    for lit in [false, true] {
+        states.push(torch_state(lit));
+        for facing in Direction::HORIZONTAL {
+            states.push(wall_torch_state(facing, lit));
+        }
+    }
+    for facing in Direction::HORIZONTAL {
+        for delay in 1..=4 {
+            for locked in [false, true] {
+                for powered in [false, true] {
+                    states.push(repeater_state(facing, delay, locked, powered));
+                }
+            }
+        }
+        for mode in [ComparatorMode::Compare, ComparatorMode::Subtract] {
+            for powered in [false, true] {
+                states.push(comparator_state(facing, mode, powered, 0));
+            }
+        }
+    }
+    for facing in Direction::ALL {
+        for powered in [false, true] {
+            states.push(observer_state(facing, powered));
+        }
+    }
+    states
 }
 
 // -- JSON model files -------------------------------------------------------
@@ -926,8 +1341,9 @@ pub const WIRE_COMPONENT_MODELS: [&str; 6] = [
     "block/redstone_dust_up",
 ];
 
-/// All base models the scene needs (excluding the wire multipart combination,
-/// which is assembled from [`WIRE_COMPONENT_MODELS`]).
+/// All built-in vanilla-compatible base models (excluding the wire multipart
+/// combination, which is assembled from [`WIRE_COMPONENT_MODELS`]).
+#[cfg(test)]
 pub fn required_model_names() -> Vec<String> {
     let mut names = vec![
         "block/stone".to_string(),

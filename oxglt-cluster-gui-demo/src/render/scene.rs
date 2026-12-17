@@ -17,8 +17,8 @@ use super::{
     atlas::Atlas,
     math::{Camera, Vec3, direction_vec, nearest_direction, rotate_y},
     model::{
-        LocalFace, StateModel, WIRE_COMPONENT_MODELS, bake_model, required_model_names,
-        resolve_model, state_model,
+        LocalFace, PackBlockstates, StateModel, WIRE_COMPONENT_MODELS, bake_model,
+        renderable_states, resolve_model,
     },
 };
 
@@ -48,25 +48,44 @@ pub struct SceneTextures {
     pub atlas: Atlas,
     pub models: HashMap<String, BakedModel>,
     pub wire_models: Vec<BakedModel>,
+    /// Optional per-power-level wire overlay models (e.g. signal strength
+    /// numbers from Redstone Tweaks-style multipart blockstates).
+    pub wire_power_models: Vec<BakedModel>,
     pub missing_models: Vec<String>,
+    blockstates: PackBlockstates,
 }
 
 impl SceneTextures {
     pub fn build(ctx: &egui::Context, pack: Option<&ResourcePack>) -> Self {
+        let blockstates = pack.map(PackBlockstates::load).unwrap_or_default();
+
+        let mut needed_models: BTreeSet<String> = BTreeSet::new();
+        for state in renderable_states() {
+            if let Some(model) = blockstates.resolve_state(state) {
+                needed_models.insert(model.model);
+            }
+        }
+        let pack_wire = blockstates.has_wire_multipart();
+        if pack_wire {
+            needed_models.extend(blockstates.wire_model_names());
+        } else {
+            needed_models.extend(WIRE_COMPONENT_MODELS.iter().map(|s| s.to_string()));
+        }
+
         let mut local_models: HashMap<String, Vec<LocalFace>> = HashMap::new();
         let mut needed_textures = BTreeSet::new();
         let mut missing_models = Vec::new();
 
-        for name in required_model_names() {
-            let Some(raw) = resolve_model(pack, &name) else {
-                missing_models.push(name);
+        for name in &needed_models {
+            let Some(raw) = resolve_model(pack, name) else {
+                missing_models.push(name.clone());
                 continue;
             };
             let faces = bake_model(&raw);
             for face in &faces {
                 needed_textures.insert(face.texture.clone());
             }
-            local_models.insert(name, faces);
+            local_models.insert(name.clone(), faces);
         }
         for sprite in ICON_TEXTURES {
             needed_textures.insert(sprite.to_string());
@@ -84,21 +103,70 @@ impl SceneTextures {
             );
         }
 
-        let mut components: [BakedModel; 6] = Default::default();
-        for (i, name) in WIRE_COMPONENT_MODELS.iter().enumerate() {
-            components[i] = models.get(*name).cloned().unwrap_or_default();
-        }
         let mut wire_models = Vec::with_capacity(81);
-        for code in 0..81usize {
-            wire_models.push(combine_wire(&components, code));
+        let mut wire_power_models = Vec::with_capacity(16);
+        if pack_wire {
+            let build_wire = |variants: Vec<StateModel>| -> BakedModel {
+                let mut faces = Vec::new();
+                for variant in variants {
+                    let Some(model) = models.get(&variant.model) else {
+                        continue;
+                    };
+                    if variant.rotation == super::math::ModelRotation::NONE {
+                        faces.extend(model.faces.iter().cloned());
+                    } else {
+                        faces.extend(
+                            model
+                                .faces
+                                .iter()
+                                .map(|f| rotate_face_rotation(f, variant.rotation)),
+                        );
+                    }
+                }
+                BakedModel { faces }
+            };
+            for code in 0..81usize {
+                let w = code % 3;
+                let s = (code / 3) % 3;
+                let e = (code / 9) % 3;
+                let n = (code / 27) % 3;
+                let side_name = |v: usize| match v {
+                    1 => "side",
+                    2 => "up",
+                    _ => "none",
+                };
+                wire_models.push(build_wire(blockstates.wire_shape_variants(
+                    side_name(n),
+                    side_name(e),
+                    side_name(s),
+                    side_name(w),
+                )));
+            }
+            for power in 0..16u8 {
+                wire_power_models.push(build_wire(blockstates.wire_power_variants(power)));
+            }
+        } else {
+            let mut components: [BakedModel; 6] = Default::default();
+            for (i, name) in WIRE_COMPONENT_MODELS.iter().enumerate() {
+                components[i] = models.get(*name).cloned().unwrap_or_default();
+            }
+            for code in 0..81usize {
+                wire_models.push(combine_wire(&components, code));
+            }
         }
 
         Self {
             atlas,
             models,
             wire_models,
+            wire_power_models,
             missing_models,
+            blockstates,
         }
+    }
+
+    pub fn state_model(&self, state: BlockState) -> Option<StateModel> {
+        self.blockstates.resolve_state(state)
     }
 
     pub fn model_faces(&self, model: &str) -> &[BakedFace] {
@@ -153,6 +221,18 @@ fn rotate_face_y(face: &BakedFace, degrees: f32) -> BakedFace {
     }
     out.normal = rotate_y(face.normal, degrees);
     out.cullface = None;
+    out
+}
+
+fn rotate_face_rotation(face: &BakedFace, rotation: super::math::ModelRotation) -> BakedFace {
+    let mut out = face.clone();
+    for corner in &mut out.corners {
+        *corner = rotation.apply_point(*corner);
+    }
+    out.normal = rotation.apply_dir(face.normal).normalized();
+    out.cullface = face
+        .cullface
+        .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
     out
 }
 
@@ -299,10 +379,25 @@ pub fn draw_world(
                     );
                 }
             }
+            if let Some(model) = textures.wire_power_models.get(wire_power(state) as usize) {
+                for face in &model.faces {
+                    queue_face(
+                        &mut queued,
+                        face,
+                        state,
+                        base,
+                        Default::default(),
+                        cluster,
+                        pos,
+                        camera,
+                        forward,
+                    );
+                }
+            }
             continue;
         }
 
-        let Some(StateModel { model, rotation }) = state_model(state) else {
+        let Some(StateModel { model, rotation }) = textures.state_model(state) else {
             continue;
         };
         for face in textures.model_faces(&model) {

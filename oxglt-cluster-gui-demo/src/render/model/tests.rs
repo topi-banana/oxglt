@@ -289,3 +289,57 @@ fn required_models_are_all_available_builtin() {
         );
     }
 }
+
+#[test]
+fn pack_blockstates_select_variants_rotations_and_wire_multipart() {
+    let dir = std::env::temp_dir().join(format!("oxglt-blockstate-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/minecraft/blockstates")).unwrap();
+    std::fs::write(
+        dir.join("assets/minecraft/blockstates/observer.json"),
+        r#"{"variants":{"facing=up,powered=true":{"model":"minecraft:block/custom/observer_on","x":270},"facing=north,powered=false":{"model":"minecraft:block/observer"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("assets/minecraft/blockstates/redstone_wire.json"),
+        r#"{"multipart":[
+            {"when":{"OR":[{"north":"none","east":"none","south":"none","west":"none"}]},"apply":{"model":"minecraft:block/dust/dot"}},
+            {"when":{"north":"side|up"},"apply":{"model":"minecraft:block/dust/side0"}},
+            {"when":{"power":3},"apply":{"model":"minecraft:block/dust/power3"}}
+        ]}"#,
+    )
+    .unwrap();
+
+    let pack = ResourcePack::open(&dir).unwrap();
+    let blockstates = PackBlockstates::load(&pack);
+    let up = blockstates
+        .resolve_state(observer_state(Direction::Up, true))
+        .unwrap();
+    assert_eq!(up.model, "block/custom/observer_on");
+    assert_eq!(up.rotation, ModelRotation::new(90.0, 0.0));
+    let fallback = blockstates
+        .resolve_state(observer_state(Direction::South, true))
+        .unwrap();
+    assert_eq!(fallback.model, "block/observer_on");
+
+    assert!(blockstates.has_wire_multipart());
+    let dot = blockstates.wire_shape_variants("none", "none", "none", "none");
+    assert_eq!(dot.len(), 1);
+    assert_eq!(dot[0].model, "block/dust/dot");
+    let side = blockstates.wire_shape_variants("side", "none", "none", "none");
+    assert_eq!(side.len(), 1);
+    assert_eq!(side[0].model, "block/dust/side0");
+    // Power-only parts never leak into shape models.
+    assert!(
+        blockstates
+            .wire_shape_variants("side", "none", "none", "none")
+            .iter()
+            .all(|m| m.model != "block/dust/power3")
+    );
+    let power = blockstates.wire_power_variants(3);
+    assert_eq!(power.len(), 1);
+    assert_eq!(power[0].model, "block/dust/power3");
+    assert!(blockstates.wire_power_variants(4).is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

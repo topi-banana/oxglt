@@ -48,9 +48,12 @@ assets/minecraft/models/block/*.json
 If the pack has no model JSONs (the common "texture pack" case), built-in
 models mirror the vanilla shapes and texture names for all supported blocks.
 Pack model overrides are parsed too, including `parent` inheritance,
-`textures` variables and element/face JSON. Legacy `textures/blocks/` paths
-are also checked. Packed folders, zip archives with a nested root folder, and
-Minecraft client jars are all supported.
+`textures` variables and element/face JSON. `blockstates/*.json` variants are
+honored (custom model paths and rotations), and multipart redstone wire
+blockstates are resolved per connection shape, including power-level overlay
+models. Legacy `textures/blocks/` paths are also checked. Packed folders, zip
+archives with a nested root folder, and Minecraft client jars are all
+supported.
 
 From the running app:
 

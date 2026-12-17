@@ -137,6 +137,41 @@ fn opens_zip_pack_with_nested_root_folder() {
 }
 
 #[test]
+fn ignores_assets_tree_pack_mcmeta_when_finding_zip_root() {
+    let dir = TempDir::new("assets-zip");
+    let zip_path = dir.path().join("assets.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        // Mimics Mojang's generated assets zip: a top-level folder, no root
+        // pack.mcmeta, and metadata files under assets/ and datapacks/.
+        writer
+            .start_file("minecraft-assets-26.4/assets/pack.mcmeta", options)
+            .unwrap();
+        writer.write_all(br#"{"language":{}}"#).unwrap();
+        writer
+            .start_file(
+                "minecraft-assets-26.4/data/minecraft/datapacks/test/pack.mcmeta",
+                options,
+            )
+            .unwrap();
+        writer.write_all(br#"{"pack":{"pack_format":1}}"#).unwrap();
+        writer
+            .start_file(
+                "minecraft-assets-26.4/assets/minecraft/textures/block/stone.png",
+                options,
+            )
+            .unwrap();
+        writer.write_all(&tiny_png([42, 43, 44, 255])).unwrap();
+        writer.finish().unwrap();
+    }
+    let pack = ResourcePack::open(&zip_path).unwrap();
+    let stone = pack.read_texture("minecraft:block/stone").unwrap().unwrap();
+    assert_eq!(stone.pixel(0, 0), [42, 43, 44, 255]);
+}
+
+#[test]
 fn opens_assets_only_jar_without_pack_mcmeta() {
     let dir = TempDir::new("jar");
     let jar_path = dir.path().join("1.20.4.jar");

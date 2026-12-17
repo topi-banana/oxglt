@@ -252,23 +252,27 @@ fn find_zip_prefix(archive: &ZipArchive<fs::File>) -> Option<String> {
     for raw_name in archive.file_names() {
         let name = raw_name.replace('\\', "/");
         if let Some(prefix) = name.strip_suffix("pack.mcmeta") {
-            meta_prefixes.push(prefix.to_string());
+            // Ignore pack.mcmeta files that belong to the assets tree (e.g.
+            // `assets/pack.mcmeta` in Mojang's assets zips) or datapacks.
+            if !prefix.contains("assets/") && !prefix.contains("/datapacks/") {
+                meta_prefixes.push(prefix.to_string());
+            }
         }
-        if let Some(idx) = name.find("assets/") {
-            let rest = &name[idx..];
-            if rest.starts_with("assets/minecraft/") || rest.matches('/').count() >= 2 {
+        if let Some(idx) = name.find("assets/minecraft/") {
+            let at_boundary = idx == 0 || name.as_bytes()[idx - 1] == b'/';
+            if at_boundary {
                 let prefix = name[..idx].to_string();
                 asset_prefixes.push((prefix.len(), prefix));
             }
         }
     }
-    if let Some(prefix) = meta_prefixes.into_iter().min_by_key(String::len) {
+    // Prefer the root that actually contains `assets/minecraft/`; zips such
+    // as Mojang's assets archives have no root pack.mcmeta and may contain
+    // unrelated nested `pack.mcmeta` files.
+    if let Some((_, prefix)) = asset_prefixes.into_iter().min_by_key(|(len, _)| *len) {
         return Some(prefix);
     }
-    asset_prefixes
-        .into_iter()
-        .min_by_key(|(len, _)| *len)
-        .map(|(_, prefix)| prefix)
+    meta_prefixes.into_iter().min_by_key(String::len)
 }
 
 fn text_component_to_string(value: &Value) -> String {
