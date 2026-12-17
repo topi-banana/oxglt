@@ -59,6 +59,206 @@ fn wire_power_color_ranges_from_dark_to_bright() {
     assert_eq!(wire_power_color(99), bright);
 }
 
+fn test_camera() -> Camera {
+    Camera {
+        pos: Vec3::new(0.0, 0.0, 0.0),
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_y: 70f32.to_radians(),
+    }
+}
+
+/// Casts a screen pixel back to the plane `x = 0.2` and returns the face's
+/// true perspective UV at that point, if the ray hits the face.
+fn raycast_wall_uv(
+    pos: egui::Pos2,
+    rect: Rect,
+    focal: f32,
+    camera: Camera,
+    uv_min: [f32; 2],
+    uv_span: [f32; 2],
+) -> Option<[f32; 2]> {
+    let dx = pos.x - rect.center().x;
+    if dx <= 0.0 {
+        return None;
+    }
+    let dy = pos.y - rect.center().y;
+    let view_dir = Vec3::new(dx / focal, -dy / focal, 1.0).normalized();
+    let world_dir =
+        camera.right() * view_dir.x + camera.up() * view_dir.y + camera.forward() * view_dir.z;
+    let t = 0.2 / world_dir.x;
+    if t <= 0.0 {
+        return None;
+    }
+    let hit = camera.pos + world_dir * t;
+    // Wall spans x=0.2, z in [-1.1, -0.1], y in [-0.5, 0.5].
+    let s = (-0.1 - hit.z) / 1.0;
+    let ty = hit.y + 0.5;
+    if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&ty) {
+        return None;
+    }
+    Some([
+        uv_min[0] + s * uv_span[0],
+        uv_min[1] + (1.0 - ty) * uv_span[1],
+    ])
+}
+
+#[test]
+fn close_grazing_face_gets_perspective_correct_uvs() {
+    let camera = test_camera();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 400.0));
+    let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
+    let atlas_size = [256.0f32, 256.0];
+    let uv_min = [0.30f32, 0.40];
+    let uv_span = [15.0 / 256.0, 15.0 / 256.0];
+    let face = RawFace {
+        corners: [
+            Vec3::new(0.2, -0.5, -0.1),
+            Vec3::new(0.2, -0.5, -1.1),
+            Vec3::new(0.2, 0.5, -1.1),
+            Vec3::new(0.2, 0.5, -0.1),
+        ],
+        uvs: [
+            [uv_min[0], uv_min[1] + uv_span[1]],
+            [uv_min[0] + uv_span[0], uv_min[1] + uv_span[1]],
+            [uv_min[0] + uv_span[0], uv_min[1]],
+            [uv_min[0], uv_min[1]],
+        ],
+        color: Color32::WHITE,
+        depth: 0.0,
+    };
+
+    let mut mesh = Mesh::default();
+    assert!(add_projected_face(
+        &mut mesh, rect, focal, camera, &face, atlas_size
+    ));
+    assert!(
+        mesh.indices.len() > 6,
+        "grazing face should be tessellated, got {} indices",
+        mesh.indices.len()
+    );
+
+    let mut checked = 0usize;
+    let mut max_err = 0.0f32;
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let verts = [
+            mesh.vertices[tri[0] as usize],
+            mesh.vertices[tri[1] as usize],
+            mesh.vertices[tri[2] as usize],
+        ];
+        let weights = [
+            [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+            [0.6, 0.2, 0.2],
+            [0.2, 0.6, 0.2],
+            [0.2, 0.2, 0.6],
+            [0.5, 0.25, 0.25],
+            [0.25, 0.5, 0.25],
+            [0.25, 0.25, 0.5],
+        ];
+        for w in weights {
+            let screen = egui::pos2(
+                w[0] * verts[0].pos.x + w[1] * verts[1].pos.x + w[2] * verts[2].pos.x,
+                w[0] * verts[0].pos.y + w[1] * verts[1].pos.y + w[2] * verts[2].pos.y,
+            );
+            let Some(true_uv) = raycast_wall_uv(screen, rect, focal, camera, uv_min, uv_span)
+            else {
+                continue;
+            };
+            let linear_uv = [
+                w[0] * verts[0].uv.x + w[1] * verts[1].uv.x + w[2] * verts[2].uv.x,
+                w[0] * verts[0].uv.y + w[1] * verts[1].uv.y + w[2] * verts[2].uv.y,
+            ];
+            let err = ((linear_uv[0] - true_uv[0]).abs() * atlas_size[0])
+                .max((linear_uv[1] - true_uv[1]).abs() * atlas_size[1]);
+            max_err = max_err.max(err);
+            checked += 1;
+        }
+    }
+    assert!(checked > 50, "expected many visible samples, got {checked}");
+    assert!(
+        max_err < 0.5,
+        "perspective UV error too high: {max_err} texels"
+    );
+}
+
+#[test]
+fn fronto_parallel_face_is_not_subdivided() {
+    let camera = test_camera();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 400.0));
+    let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
+    let face = RawFace {
+        corners: [
+            Vec3::new(-0.5, 0.5, -2.0),
+            Vec3::new(0.5, 0.5, -2.0),
+            Vec3::new(0.5, -0.5, -2.0),
+            Vec3::new(-0.5, -0.5, -2.0),
+        ],
+        uvs: [
+            [0.0, 0.0],
+            [15.0 / 256.0, 0.0],
+            [15.0 / 256.0, 15.0 / 256.0],
+            [0.0, 15.0 / 256.0],
+        ],
+        color: Color32::WHITE,
+        depth: 0.0,
+    };
+    let mut mesh = Mesh::default();
+    assert!(add_projected_face(
+        &mut mesh,
+        rect,
+        focal,
+        camera,
+        &face,
+        [256.0, 256.0]
+    ));
+    // Constant depth has no perspective distortion, so the quad stays as its
+    // two original triangles.
+    assert_eq!(mesh.indices.len(), 6);
+    assert_eq!(mesh.vertices.len(), 6);
+}
+
+#[test]
+fn clipped_face_stays_inside_viewport() {
+    let camera = test_camera();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 400.0));
+    let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
+    let face = RawFace {
+        corners: [
+            Vec3::new(0.2, -0.5, 0.5),
+            Vec3::new(0.2, -0.5, -5.0),
+            Vec3::new(0.2, 0.5, -5.0),
+            Vec3::new(0.2, 0.5, 0.5),
+        ],
+        uvs: [
+            [0.0, 0.0],
+            [15.0 / 256.0, 0.0],
+            [15.0 / 256.0, 15.0 / 256.0],
+            [0.0, 15.0 / 256.0],
+        ],
+        color: Color32::WHITE,
+        depth: 0.0,
+    };
+    let mut mesh = Mesh::default();
+    assert!(add_projected_face(
+        &mut mesh,
+        rect,
+        focal,
+        camera,
+        &face,
+        [256.0, 256.0]
+    ));
+    assert!(!mesh.is_empty());
+    let min_x = rect.left() - SCREEN_CLIP_MARGIN - 0.01;
+    let max_x = rect.right() + SCREEN_CLIP_MARGIN + 0.01;
+    let min_y = rect.top() - SCREEN_CLIP_MARGIN - 0.01;
+    let max_y = rect.bottom() + SCREEN_CLIP_MARGIN + 0.01;
+    for v in &mesh.vertices {
+        assert!(v.pos.x >= min_x && v.pos.x <= max_x, "x={}", v.pos.x);
+        assert!(v.pos.y >= min_y && v.pos.y <= max_y, "y={}", v.pos.y);
+    }
+    assert!(mesh.indices.len() / 3 <= 2 * (1 << MAX_SUBDIV_DEPTH));
+}
+
 #[test]
 fn combine_wire_matches_vanilla_multipart_rules() {
     let mut components: [BakedModel; 6] = Default::default();

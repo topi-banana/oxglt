@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use eframe::egui::{self, Color32, Mesh, Painter, Rect, Shape, Vec2, pos2};
+use eframe::egui::{self, Color32, Mesh, Painter, Pos2, Rect, Shape, Vec2, pos2};
 
 use oxglt_blocks::redstone::wire::{WireState, is_wire, wire_power};
 use oxglt_core::cluster::Cluster;
@@ -422,12 +422,14 @@ pub fn draw_world(
     });
 
     let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
+    let [atlas_w, atlas_h] = textures.atlas.handle.size();
+    let atlas_size = [atlas_w.max(1) as f32, atlas_h.max(1) as f32];
     let mut mesh = Mesh::with_texture(textures.atlas.handle.id());
     mesh.reserve_triangles(queued.len() * 2);
     mesh.reserve_vertices(queued.len() * 4);
 
     for face in &queued {
-        if add_projected_face(&mut mesh, rect, focal, camera, face) {
+        if add_projected_face(&mut mesh, rect, focal, camera, face, atlas_size) {
             stats.drawn_faces += 1;
         }
     }
@@ -514,6 +516,16 @@ fn face_on_boundary(
 }
 
 const NEAR_PLANE: f32 = 0.05;
+/// Extra screen-space margin kept when clipping projected faces against the
+/// viewport.
+const SCREEN_CLIP_MARGIN: f32 = 4.0;
+const MAX_CLIP_VERTS: usize = 16;
+/// Maximum affine-interpolation error tolerated per screen triangle, measured
+/// in atlas texels.
+const MAX_UV_ERROR_TEXELS: f32 = 0.15;
+/// Triangles smaller than this on screen are no longer subdivided.
+const MIN_SUBDIV_EDGE_PX: f32 = 0.75;
+const MAX_SUBDIV_DEPTH: u32 = 12;
 
 #[derive(Clone, Copy)]
 struct ClipVertex {
@@ -522,50 +534,48 @@ struct ClipVertex {
     color: Color32,
 }
 
-fn add_projected_face(
-    mesh: &mut Mesh,
-    rect: Rect,
-    focal: f32,
-    camera: Camera,
-    face: &RawFace,
-) -> bool {
-    let mut input = [ClipVertex {
-        view: Vec3::ZERO,
-        uv: [0.0, 0.0],
-        color: face.color,
-    }; 4];
-    for i in 0..4 {
-        input[i] = ClipVertex {
-            view: camera.to_view(face.corners[i]),
-            uv: face.uvs[i],
-            color: face.color,
-        };
-    }
+/// A projected vertex carrying `1 / z` so midpoint subdivision can compute
+/// perspective-correct UVs. egui only interpolates UVs linearly in screen
+/// space, so faces are tessellated until that affine error is negligible.
+#[derive(Clone, Copy)]
+struct ScreenVertex {
+    pos: Pos2,
+    uv: [f32; 2],
+    inv_z: f32,
+    color: Color32,
+}
 
-    let mut output = [ClipVertex {
-        view: Vec3::ZERO,
-        uv: [0.0, 0.0],
-        color: face.color,
-    }; 8];
+fn clip_polygon<F: Fn(Vec3) -> f32>(
+    poly: &mut [ClipVertex; MAX_CLIP_VERTS],
+    len: &mut usize,
+    scratch: &mut [ClipVertex; MAX_CLIP_VERTS],
+    signed_distance: F,
+) {
+    if *len == 0 {
+        return;
+    }
+    let n = *len;
     let mut out_len = 0usize;
-    for i in 0..4 {
-        let a = input[i];
-        let b = input[(i + 1) % 4];
-        let a_in = a.view.z >= NEAR_PLANE;
-        let b_in = b.view.z >= NEAR_PLANE;
-        if a_in {
-            output[out_len] = a;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let da = signed_distance(a.view);
+        let db = signed_distance(b.view);
+        let a_in = da >= 0.0;
+        let b_in = db >= 0.0;
+        if a_in && out_len < MAX_CLIP_VERTS {
+            scratch[out_len] = a;
             out_len += 1;
         }
         if a_in != b_in {
-            let t = (NEAR_PLANE - a.view.z) / (b.view.z - a.view.z);
+            let t = da / (da - db);
             let view = a.view + (b.view - a.view) * t;
             let uv = [
                 a.uv[0] + (b.uv[0] - a.uv[0]) * t,
                 a.uv[1] + (b.uv[1] - a.uv[1]) * t,
             ];
-            if out_len < output.len() {
-                output[out_len] = ClipVertex {
+            if out_len < MAX_CLIP_VERTS {
+                scratch[out_len] = ClipVertex {
                     view,
                     uv,
                     color: a.color,
@@ -574,29 +584,172 @@ fn add_projected_face(
             }
         }
     }
-    if out_len < 3 {
+    poly[..out_len].copy_from_slice(&scratch[..out_len]);
+    *len = out_len;
+}
+
+fn add_projected_face(
+    mesh: &mut Mesh,
+    rect: Rect,
+    focal: f32,
+    camera: Camera,
+    face: &RawFace,
+    atlas_size: [f32; 2],
+) -> bool {
+    let mut poly = [ClipVertex {
+        view: Vec3::ZERO,
+        uv: [0.0, 0.0],
+        color: face.color,
+    }; MAX_CLIP_VERTS];
+    for i in 0..4 {
+        poly[i] = ClipVertex {
+            view: camera.to_view(face.corners[i]),
+            uv: face.uvs[i],
+            color: face.color,
+        };
+    }
+    let mut len = 4usize;
+    let mut scratch = [poly[0]; MAX_CLIP_VERTS];
+
+    clip_polygon(&mut poly, &mut len, &mut scratch, |view| {
+        view.z - NEAR_PLANE
+    });
+    if len < 3 {
         return false;
     }
 
+    // Clip to the viewport too, so off-screen parts of near faces do not get
+    // tessellated and projected.
     let center = rect.center();
-    let base_index = mesh.vertices.len() as u32;
-    for vertex in &output[..out_len] {
+    let k_left = (rect.left() - SCREEN_CLIP_MARGIN - center.x) / focal;
+    let k_right = (rect.right() + SCREEN_CLIP_MARGIN - center.x) / focal;
+    let k_top = (rect.top() - SCREEN_CLIP_MARGIN - center.y) / focal;
+    let k_bottom = (rect.bottom() + SCREEN_CLIP_MARGIN - center.y) / focal;
+    clip_polygon(&mut poly, &mut len, &mut scratch, |v| v.x - k_left * v.z);
+    clip_polygon(&mut poly, &mut len, &mut scratch, |v| k_right * v.z - v.x);
+    clip_polygon(&mut poly, &mut len, &mut scratch, |v| -v.y - k_top * v.z);
+    clip_polygon(&mut poly, &mut len, &mut scratch, |v| v.y + k_bottom * v.z);
+    if len < 3 {
+        return false;
+    }
+
+    let mut screen = [ScreenVertex {
+        pos: Pos2::ZERO,
+        uv: [0.0, 0.0],
+        inv_z: 0.0,
+        color: face.color,
+    }; MAX_CLIP_VERTS];
+    for (i, vertex) in poly[..len].iter().enumerate() {
         let z = vertex.view.z.max(NEAR_PLANE);
-        let screen = pos2(
-            center.x + vertex.view.x / z * focal,
-            center.y - vertex.view.y / z * focal,
-        );
+        let inv_z = 1.0 / z;
+        screen[i] = ScreenVertex {
+            pos: pos2(
+                center.x + vertex.view.x * inv_z * focal,
+                center.y - vertex.view.y * inv_z * focal,
+            ),
+            uv: vertex.uv,
+            inv_z,
+            color: vertex.color,
+        };
+    }
+
+    for i in 1..(len - 1) {
+        emit_projected_triangle(mesh, [screen[0], screen[i], screen[i + 1]], atlas_size, 0);
+    }
+    true
+}
+
+fn emit_projected_triangle(
+    mesh: &mut Mesh,
+    tri: [ScreenVertex; 3],
+    atlas_size: [f32; 2],
+    depth: u32,
+) {
+    if depth < MAX_SUBDIV_DEPTH && triangle_needs_subdivision(&tri, atlas_size) {
+        let edges = [(0usize, 1usize, 2usize), (1, 2, 0), (2, 0, 1)];
+        let longest = edges
+            .into_iter()
+            .max_by(|a, b| {
+                let la = (tri[a.0].pos - tri[a.1].pos).length_sq();
+                let lb = (tri[b.0].pos - tri[b.1].pos).length_sq();
+                la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+        let (i, j, k) = longest;
+        let mid = midpoint(&tri[i], &tri[j]);
+        emit_projected_triangle(mesh, [tri[i], mid, tri[k]], atlas_size, depth + 1);
+        emit_projected_triangle(mesh, [mid, tri[j], tri[k]], atlas_size, depth + 1);
+        return;
+    }
+
+    let base = mesh.vertices.len() as u32;
+    for vertex in tri {
         mesh.vertices.push(egui::epaint::Vertex {
-            pos: screen,
+            pos: vertex.pos,
             uv: pos2(vertex.uv[0], vertex.uv[1]),
             color: vertex.color,
         });
     }
-    for i in 1..(out_len as u32 - 1) {
-        mesh.indices
-            .extend_from_slice(&[base_index, base_index + i, base_index + i + 1]);
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+}
+
+fn midpoint(a: &ScreenVertex, b: &ScreenVertex) -> ScreenVertex {
+    let inv_z = (a.inv_z + b.inv_z) * 0.5;
+    let uv = [
+        (a.uv[0] * a.inv_z + b.uv[0] * b.inv_z) / (2.0 * inv_z),
+        (a.uv[1] * a.inv_z + b.uv[1] * b.inv_z) / (2.0 * inv_z),
+    ];
+    ScreenVertex {
+        pos: a.pos + (b.pos - a.pos) * 0.5,
+        uv,
+        inv_z,
+        color: a.color,
     }
-    true
+}
+
+fn triangle_needs_subdivision(tri: &[ScreenVertex; 3], atlas_size: [f32; 2]) -> bool {
+    let mut max_edge_sq = 0.0f32;
+    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+        max_edge_sq = max_edge_sq.max((tri[a].pos - tri[b].pos).length_sq());
+    }
+    if max_edge_sq <= MIN_SUBDIV_EDGE_PX * MIN_SUBDIV_EDGE_PX {
+        return false;
+    }
+    perspective_uv_error_texels(tri, atlas_size) > MAX_UV_ERROR_TEXELS
+}
+
+fn perspective_uv_error_texels(tri: &[ScreenVertex; 3], atlas_size: [f32; 2]) -> f32 {
+    // Sample the centroid and edge midpoints. Vertices themselves have zero
+    // error; the rational interpolation error peaks inside / on edges.
+    const SAMPLES: [[f32; 3]; 4] = [
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.5, 0.5, 0.0],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+    ];
+    let mut max_err = 0.0f32;
+    for weights in SAMPLES {
+        let mut inv_z = 0.0f32;
+        let mut correct = [0.0f32; 2];
+        let mut linear = [0.0f32; 2];
+        for i in 0..3 {
+            let w = weights[i];
+            inv_z += w * tri[i].inv_z;
+            for c in 0..2 {
+                correct[c] += w * tri[i].uv[c] * tri[i].inv_z;
+                linear[c] += w * tri[i].uv[c];
+            }
+        }
+        if inv_z <= 0.0 {
+            continue;
+        }
+        let inv_z = 1.0 / inv_z;
+        for c in 0..2 {
+            let err = (correct[c] * inv_z - linear[c]).abs() * atlas_size[c];
+            max_err = max_err.max(err);
+        }
+    }
+    max_err
 }
 
 fn draw_sky(painter: &Painter, rect: Rect, camera: Camera) {
