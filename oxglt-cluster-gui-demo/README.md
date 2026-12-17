@@ -121,6 +121,18 @@ torches); cubes use isometric model icons.
 - `?` / `F1` — controls & help
 - `Esc` — release mouse / pause menu
 
+**Mouse capture**
+
+While playing, the cursor is hidden and captured inside the normal game
+window. On native Wayland the window uses pointer locking; on X11 it uses
+pointer confinement. Under WSLg, where Wayland pointer constraints cannot clip the
+Windows host cursor and a locked pointer suppresses RDP motion events, the
+demo starts a small Windows PowerShell helper that calls `ClipCursor()` on the
+game window's client area and recenters the cursor near the window edges. This
+keeps the pointer inside the windowed game with unlimited mouse-look range; no
+fullscreen mode is used. The helper exits (and releases the cursor clip) when
+the capture stops or the app closes.
+
 ## Rendering notes
 
 The world is drawn with egui's textured mesh painter: textured quads are

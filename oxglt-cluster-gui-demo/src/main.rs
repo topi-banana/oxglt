@@ -8,6 +8,7 @@ mod player;
 mod render;
 mod resource_pack;
 mod texture;
+mod wsl_cursor;
 
 use std::path::PathBuf;
 

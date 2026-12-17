@@ -35,6 +35,7 @@ use crate::{
         DrawStats, SceneTextures, draw_block_outline, draw_world, paint_held_item, paint_item_icon,
     },
     resource_pack::{PackCandidate, ResourcePack, discover_packs},
+    wsl_cursor::WslCursorClip,
 };
 
 const LOG_CAPACITY: usize = 100;
@@ -116,8 +117,14 @@ pub struct DemoApp {
     pub walk_time: f32,
     pub last_stats: DrawStats,
 
-    capture_applied: bool,
-    skip_look_frame: bool,
+    cursor_grab_applied: CursorGrab,
+    cursor_visible_applied: bool,
+    wsl_cursor: Option<WslCursorClip>,
+    wsl_capture_requested: bool,
+    wsl_cursor_captured: bool,
+    pointer_captured: bool,
+    last_pointer_pos: Option<Pos2>,
+    skip_look_frames: u8,
     pub(crate) pending_pack: Option<Option<PathBuf>>,
     next_tick: Instant,
     last_frame: Instant,
@@ -178,6 +185,11 @@ impl DemoApp {
             .map(|p| p.origin.display().to_string())
             .unwrap_or_default();
 
+        let wsl_cursor = if cfg!(test) {
+            None
+        } else {
+            WslCursorClip::spawn_if_wsl()
+        };
         let mut app = Self {
             cluster,
             tracked,
@@ -203,8 +215,14 @@ impl DemoApp {
             attack_swing: 0.0,
             walk_time: 0.0,
             last_stats: DrawStats::default(),
-            capture_applied: false,
-            skip_look_frame: true,
+            cursor_grab_applied: CursorGrab::None,
+            cursor_visible_applied: true,
+            wsl_cursor,
+            wsl_capture_requested: false,
+            wsl_cursor_captured: false,
+            pointer_captured: false,
+            last_pointer_pos: None,
+            skip_look_frames: 3,
             pending_pack: None,
             next_tick: Instant::now(),
             last_frame: Instant::now(),
@@ -236,7 +254,13 @@ impl DemoApp {
                 FLOOR_HALF * 2
             ));
         }
-        app.log("click to capture the mouse — WASD move, double-space fly, Esc menu");
+        app.pointer_captured = app.wsl_cursor.is_none();
+        if app.wsl_cursor.is_some() {
+            app.log("WSLg detected: clipping cursor to the game window");
+        } else if crate::wsl_cursor::running_under_wsl() {
+            app.log("WSLg cursor helper unavailable — mouse may leave the window");
+        }
+        app.log("mouse captured — WASD move, double-space fly, Esc menu");
         if app.playing {
             app.log(format!("playing at {} tps", app.tps));
             app.next_tick = Instant::now() + app.tick_period();
@@ -279,7 +303,8 @@ impl DemoApp {
         self.attack_swing = (self.attack_swing - dt * 4.0).max(0.0);
 
         let events = ctx.input(|i| i.events.clone());
-        let motion = ctx.input(|i| i.pointer.motion().unwrap_or_else(|| i.pointer.delta()));
+        let raw_motion = ctx.input(|i| i.pointer.motion());
+        let pointer_delta = ctx.input(|i| i.pointer.delta());
         let focused = ctx.input(|i| i.focused);
 
         // Handle files dropped onto the window as resource packs.
@@ -307,8 +332,14 @@ impl DemoApp {
         }
         let _ = focused;
 
+        if self.mode == UiMode::Playing && self.pointer_captured {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+
         match self.mode {
-            UiMode::Playing => self.handle_playing_input(ctx, &events, motion, dt),
+            UiMode::Playing => {
+                self.handle_playing_input(ctx, &events, raw_motion, pointer_delta, dt)
+            }
             UiMode::Pause => self.handle_overlay_keys(&events, UiMode::Playing),
             UiMode::Inventory => self.handle_overlay_keys(&events, UiMode::Playing),
             UiMode::ResourcePacks => self.handle_overlay_keys(&events, UiMode::Playing),
@@ -357,7 +388,8 @@ impl DemoApp {
         &mut self,
         ctx: &egui::Context,
         events: &[Event],
-        motion: Vec2,
+        raw_motion: Option<Vec2>,
+        pointer_delta: Vec2,
         dt: f32,
     ) {
         let modifiers = ctx.input(|i| i.modifiers);
@@ -404,13 +436,22 @@ impl DemoApp {
             return;
         }
 
-        // Mouse look while captured. The first frame after (re)capturing is
+        // Mouse look while captured. A few frames after (re)capturing are
         // ignored so the pointer grab/recenter cannot yank the camera.
-        if self.skip_look_frame {
-            self.skip_look_frame = false;
-        } else if self.capture_applied && (motion.x != 0.0 || motion.y != 0.0) {
-            let clamped = Vec2::new(motion.x.clamp(-400.0, 400.0), motion.y.clamp(-400.0, 400.0));
-            self.player.add_look(clamped.x, clamped.y, LOOK_SENSITIVITY);
+        if self.skip_look_frames > 0 {
+            self.skip_look_frames -= 1;
+            self.last_pointer_pos = None;
+        } else if self.pointer_captured {
+            let motion = if self.wsl_cursor.is_some() {
+                self.wsl_look_delta(events, ctx.content_rect().center())
+            } else {
+                raw_motion.unwrap_or(pointer_delta)
+            };
+            if motion.x != 0.0 || motion.y != 0.0 {
+                let clamped =
+                    Vec2::new(motion.x.clamp(-400.0, 400.0), motion.y.clamp(-400.0, 400.0));
+                self.player.add_look(clamped.x, clamped.y, LOOK_SENSITIVITY);
+            }
         }
         if scroll != 0.0 {
             let step = if scroll > 0.0 { -1 } else { 1 };
@@ -550,7 +591,7 @@ impl DemoApp {
         let shift_down = input.sneak;
         if left_down {
             self.left_hold -= dt;
-            if self.left_hold <= 0.0 && self.capture_applied {
+            if self.left_hold <= 0.0 && self.pointer_captured {
                 self.break_target();
                 self.left_hold = REPEAT_DELAY;
                 self.attack_swing = 1.0;
@@ -560,7 +601,7 @@ impl DemoApp {
         }
         if right_down {
             self.right_hold -= dt;
-            if self.right_hold <= 0.0 && self.capture_applied {
+            if self.right_hold <= 0.0 && self.pointer_captured {
                 if self.use_target(shift_down) {
                     self.right_hold = REPEAT_DELAY;
                 } else {
@@ -579,18 +620,116 @@ impl DemoApp {
     }
 
     fn sync_capture(&mut self, ctx: &egui::Context) {
-        let want = self.mode == UiMode::Playing;
-        if want != self.capture_applied {
-            if want {
-                ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Locked));
-                ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
-                self.skip_look_frame = true;
-            } else {
-                ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
-                ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+        let want_capture = self.mode == UiMode::Playing;
+
+        if self.wsl_cursor.is_some() {
+            let events = self.wsl_cursor.as_mut().unwrap().poll_events();
+            for event in events {
+                match event.as_str() {
+                    "clipped" => {
+                        self.wsl_cursor_captured = true;
+                        self.pointer_captured = true;
+                        self.last_pointer_pos = None;
+                        self.skip_look_frames = 3;
+                        if self.cursor_visible_applied {
+                            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
+                            self.cursor_visible_applied = false;
+                        }
+                    }
+                    "released" => {
+                        self.wsl_cursor_captured = false;
+                        self.pointer_captured = false;
+                    }
+                    _ => {}
+                }
             }
-            self.capture_applied = want;
+
+            if want_capture && !self.wsl_capture_requested {
+                if let Some(helper) = &mut self.wsl_cursor {
+                    helper.request_capture();
+                }
+                self.wsl_capture_requested = true;
+                self.wsl_cursor_captured = false;
+                self.pointer_captured = false;
+                self.last_pointer_pos = None;
+            } else if !want_capture && self.wsl_capture_requested {
+                if let Some(helper) = &mut self.wsl_cursor {
+                    helper.release();
+                }
+                self.wsl_capture_requested = false;
+                self.wsl_cursor_captured = false;
+                self.pointer_captured = false;
+                self.last_pointer_pos = None;
+                if !self.cursor_visible_applied {
+                    ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+                    self.cursor_visible_applied = true;
+                }
+            }
+
+            if self.wsl_cursor.as_mut().is_some_and(|h| !h.is_alive()) {
+                self.wsl_cursor = None;
+                self.wsl_capture_requested = false;
+                self.wsl_cursor_captured = false;
+                self.pointer_captured = false;
+                if !self.cursor_visible_applied {
+                    ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+                    self.cursor_visible_applied = true;
+                }
+                self.log("WSLg cursor helper exited");
+            }
+            return;
         }
+
+        let want_grab = if want_capture {
+            preferred_cursor_grab()
+        } else {
+            CursorGrab::None
+        };
+        let want_visible = !want_capture;
+
+        if want_visible != self.cursor_visible_applied {
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(want_visible));
+            self.cursor_visible_applied = want_visible;
+            if !want_visible {
+                self.skip_look_frames = 3;
+            }
+        }
+        if want_grab != self.cursor_grab_applied {
+            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(want_grab));
+            self.cursor_grab_applied = want_grab;
+            if want_grab != CursorGrab::None {
+                self.skip_look_frames = 3;
+            }
+        }
+        self.pointer_captured = want_capture;
+    }
+
+    /// Accumulates pointer deltas from raw pointer-move events, skipping the
+    /// jump produced when the WSLg helper recenters the clipped host cursor.
+    fn wsl_look_delta(&mut self, events: &[Event], center: Pos2) -> Vec2 {
+        let mut delta = Vec2::ZERO;
+        for event in events {
+            if let Event::PointerMoved(pos) = event {
+                if let Some(prev) = self.last_pointer_pos {
+                    let jump = *pos - prev;
+                    let prev_dist = prev.distance(center);
+                    let pos_dist = pos.distance(center);
+                    // The helper recenters the clipped Windows cursor by
+                    // jumping it back near the window center. Wayland/RDP can
+                    // coalesce that jump with real movement, so detect it by
+                    // the large inward jump and keep only the movement after
+                    // the recenter.
+                    let recentered = jump.length() > 150.0 && pos_dist + 60.0 < prev_dist;
+                    if recentered {
+                        delta += *pos - center;
+                    } else {
+                        delta += jump;
+                    }
+                }
+                self.last_pointer_pos = Some(*pos);
+            }
+        }
+        delta
     }
 
     // -- world operations ---------------------------------------------------
@@ -1290,6 +1429,19 @@ impl DemoApp {
         }
         let _ = rect.left();
     }
+}
+
+fn preferred_cursor_grab() -> CursorGrab {
+    #[cfg(target_os = "linux")]
+    {
+        // winit's X11 backend does not implement CursorGrabMode::Locked, while
+        // Confined keeps the pointer inside the window. Raw mouse motion still
+        // provides unbounded look deltas.
+        if env::var_os("WAYLAND_DISPLAY").is_none() {
+            return CursorGrab::Confined;
+        }
+    }
+    CursorGrab::Locked
 }
 
 fn block_intersects_player(app: &DemoApp, pos: BlockPos) -> bool {

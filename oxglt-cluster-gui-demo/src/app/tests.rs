@@ -422,6 +422,44 @@ fn headless_frame_paints_world_and_every_overlay() {
 }
 
 #[test]
+fn wsl_look_delta_accumulates_moves_and_skips_helper_recenter() {
+    let (_ctx, mut app) = test_app();
+    let center = pos2(640.0, 400.0);
+
+    app.last_pointer_pos = Some(center);
+    let events = vec![
+        Event::PointerMoved(pos2(650.0, 405.0)),
+        Event::PointerMoved(pos2(670.0, 415.0)),
+    ];
+    assert_eq!(app.wsl_look_delta(&events, center), vec2(30.0, 15.0));
+    assert_eq!(app.last_pointer_pos, Some(pos2(670.0, 415.0)));
+
+    // Helper recenters from near the edge back to the window center; that
+    // jump must not turn the camera, but movement after it still should.
+    app.last_pointer_pos = Some(pos2(1200.0, 780.0));
+    let events = vec![
+        Event::PointerMoved(center),
+        Event::PointerMoved(pos2(655.0, 408.0)),
+    ];
+    assert_eq!(app.wsl_look_delta(&events, center), vec2(15.0, 8.0));
+
+    // The event compositor may coalesce the recenter jump with subsequent
+    // real movement, reporting center + movement directly.
+    app.last_pointer_pos = Some(pos2(1200.0, 780.0));
+    let events = vec![Event::PointerMoved(center + vec2(7.0, 4.0))];
+    assert_eq!(app.wsl_look_delta(&events, center), vec2(7.0, 4.0));
+}
+
+#[test]
+fn wsl_look_delta_ignores_non_pointer_events() {
+    let (_ctx, mut app) = test_app();
+    app.last_pointer_pos = Some(pos2(100.0, 100.0));
+    let events = vec![Event::PointerGone];
+    assert_eq!(app.wsl_look_delta(&events, pos2(640.0, 400.0)), Vec2::ZERO);
+    assert_eq!(app.last_pointer_pos, Some(pos2(100.0, 100.0)));
+}
+
+#[test]
 fn select_slot_wraps_with_scroll_direction() {
     let (_ctx, mut app) = test_app();
     app.select_slot(0);
