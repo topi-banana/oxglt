@@ -125,6 +125,11 @@ fn get_alternate_signal_at<const N: usize>(
             wire::wire_power(state) as i32
         };
     }
+    if !diodes_only && super::redstone_block::is_redstone_block(state) {
+        // `SignalGetter#getControlInputSignal` special-cases the block of
+        // redstone: its weak signal is accepted as a comparator side input.
+        return 15;
+    }
     let is_input = if diodes_only {
         is_diode(state)
     } else {
@@ -136,7 +141,6 @@ fn get_alternate_signal_at<const N: usize>(
     if !is_input {
         return 0;
     }
-    // A redstone block would always read 15; that block is not registered yet.
     cluster.get_direct_signal(pos, direction)
 }
 

@@ -19,7 +19,7 @@ use oxglt_core::{
 };
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
-use crate::redstone::{OBSERVER_BASE, OBSERVER_COUNT};
+use crate::redstone::{REDSTONE_BLOCK_BASE, REDSTONE_BLOCK_COUNT};
 
 pub use base::{PISTON, PistonBaseBlock, STICKY_PISTON};
 pub use head::{PISTON_HEAD, PistonHeadBlock};
@@ -35,7 +35,7 @@ pub enum PistonType {
 }
 
 // Piston base: FACING (6 directions) then EXTENDED (2 values).
-pub const PISTON_BASE: u16 = OBSERVER_BASE + OBSERVER_COUNT;
+pub const PISTON_BASE: u16 = REDSTONE_BLOCK_BASE + REDSTONE_BLOCK_COUNT;
 pub const PISTON_COUNT: u16 = 6 * 2; // 12
 // Sticky piston: same layout as the piston.
 pub const STICKY_PISTON_BASE: u16 = PISTON_BASE + PISTON_COUNT;

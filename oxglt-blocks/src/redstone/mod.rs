@@ -1,5 +1,5 @@
 //! Redstone components: dust (wire), torches, wall torches, repeaters,
-//! comparators and observers.
+//! comparators, observers and the block of redstone.
 //!
 //! Block state ids are assigned by this crate because there is no block-state
 //! registry yet. Each block owns a contiguous range; the layout within a range
@@ -9,6 +9,7 @@
 pub mod comparator;
 pub mod diode;
 pub mod observer;
+pub mod redstone_block;
 pub mod repeater;
 pub mod torch;
 pub mod wall_torch;
@@ -19,6 +20,10 @@ use oxglt_util::blockstate::BlockState;
 
 pub use comparator::{COMPARATOR, ComparatorBlock};
 pub use observer::{OBSERVER, ObserverBlock};
+pub use redstone_block::{
+    POWERED_BLOCK, PoweredBlock, REDSTONE_BLOCK, REDSTONE_BLOCK_STATE, RedstoneBlock,
+    is_redstone_block, redstone_block_state,
+};
 pub use repeater::{REPEATER, RepeaterBlock};
 pub use torch::{REDSTONE_TORCH, RedstoneTorchBlock};
 pub use wall_torch::{WALL_REDSTONE_TORCH, WallRedstoneTorchBlock};
@@ -66,6 +71,9 @@ pub const COMPARATOR_COUNT: u16 = 4 * 2 * 2 * 16; // 256
 // Observer: FACING (6 directions) then POWERED (2 values).
 pub const OBSERVER_BASE: u16 = COMPARATOR_BASE + COMPARATOR_COUNT;
 pub const OBSERVER_COUNT: u16 = 6 * 2; // 12
+// Redstone block: a single state (no properties).
+pub const REDSTONE_BLOCK_BASE: u16 = OBSERVER_BASE + OBSERVER_COUNT;
+pub const REDSTONE_BLOCK_COUNT: u16 = 1;
 
 /// Registers all redstone block states.
 pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
@@ -86,6 +94,9 @@ pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
     }
     for i in 0..OBSERVER_COUNT {
         palette.register(BlockState::new(OBSERVER_BASE + i), &OBSERVER);
+    }
+    for i in 0..REDSTONE_BLOCK_COUNT {
+        palette.register(BlockState::new(REDSTONE_BLOCK_BASE + i), &REDSTONE_BLOCK);
     }
 }
 
