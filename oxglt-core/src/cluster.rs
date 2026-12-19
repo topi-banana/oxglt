@@ -9,9 +9,10 @@ use oxglt_util::{
 use crate::{
     block::{
         ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs,
-        OnScheduledTickArgs, SignalArgs,
+        OnScheduledTickArgs, SignalArgs, TriggerEventArgs, UPDATE_MOVE_BY_PISTON,
+        UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE,
     },
-    block_entity::{BlockEntity, BlockEntityTickArgs},
+    block_entity::{BlockEntity, BlockEntityTickArgs, PreRemoveSideEffectsArgs},
     chunk::Chunk,
     palette::Palette,
     scheduler::{TickPriority, TickScheduler},
@@ -85,6 +86,18 @@ impl<const N: usize> LoadedChunk<N> {
     }
 }
 
+/// `BlockEventData`: a block event queued through `Level#blockEvent` and run
+/// by `ServerLevel#runBlockEvents` on a later tick. `block` is the state the
+/// event was queued with; dispatch only checks the block type, like
+/// `BlockState#is(Block)`.
+#[derive(Clone, Copy)]
+struct BlockEventData {
+    pos: BlockPos,
+    block: BlockState,
+    id: i32,
+    param: i32,
+}
+
 pub struct Cluster<'block, const N: usize> {
     palette: Palette<'block, N>,
     chunks: BTreeMap<ChunkPos, LoadedChunk<N>>,
@@ -105,6 +118,13 @@ pub struct Cluster<'block, const N: usize> {
     /// concurrent levels (e.g. parallel tests) from racing on it. It is cleared
     /// only while measuring the best non-wire neighbor signal.
     should_signal: AtomicBool,
+    /// `ServerLevel#blockEvents`: pending block events in queue order. Vanilla
+    /// uses an `ObjectLinkedOpenHashSet`, so identical events are queued once;
+    /// [`Cluster::add_block_event`] deduplicates by block type, not state.
+    block_events: Vec<BlockEventData>,
+    /// `ServerLevel#handlingTick`: true from the start of `tick` until the
+    /// block-event pass finishes; entities and block entities tick after it.
+    handling_tick: bool,
     /// `Level#blockEntityTickers`: the registered block entities, iterated in
     /// registration order (vanilla appends to an `ArrayList`). This single
     /// list also plays the part of the chunks' block-entity maps: there is at
@@ -141,6 +161,8 @@ impl<'block, const N: usize> Cluster<'block, N> {
             neighbor_pending: Vec::new(),
             recent_torch_toggles: Vec::new(),
             should_signal: AtomicBool::new(true),
+            block_events: Vec::new(),
+            handling_tick: false,
             block_entities: Vec::new(),
             pending_block_entities: Vec::new(),
             ticking_block_entities: false,
@@ -302,10 +324,10 @@ impl<'block, const N: usize> Cluster<'block, N> {
             .set_block_state(pos, state)
     }
 
-    /// `Level#setBlock(pos, state, flags)`. Runs `onRemove`/`onPlace` and, when
-    /// flag `1` is set, notifies neighbors. Flag `64` marks piston moves.
-    /// Returns `false` when the position is out of range or the state is
-    /// unchanged, matching vanilla.
+    /// `Level#setBlock(pos, state, flags)`. Runs the block-entity removal
+    /// side effects, `onRemove`/`onPlace` and, when flag `1` is set, notifies
+    /// neighbors. Flag `64` marks piston moves. Returns `false` when the
+    /// position is out of range or the state is unchanged, matching vanilla.
     pub fn set_block(&mut self, pos: BlockPos, state: BlockState, flags: u32) -> bool {
         let Some(old_state) = self.set_block_state(pos, state) else {
             return false;
@@ -314,7 +336,22 @@ impl<'block, const N: usize> Cluster<'block, N> {
             return false;
         }
 
-        let moved_by_piston = (flags & 64) != 0;
+        let moved_by_piston = (flags & UPDATE_MOVE_BY_PISTON) != 0;
+
+        // `LevelChunk#setBlockState`: when the block type changes and the old
+        // block owned a block entity, run its `preRemoveSideEffects` (unless
+        // the write skips side effects), then remove the entity.
+        if !self.same_block(old_state, state)
+            && self
+                .palette
+                .get(old_state)
+                .is_some_and(|block| block.has_block_entity(old_state))
+        {
+            if (flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS) == 0 {
+                self.pre_remove_block_entity(pos, &old_state);
+            }
+            self.remove_block_entity(pos);
+        }
 
         // `LevelChunk#setBlockState` runs the old block's `onRemove` then the
         // new block's `onPlace` before `markAndNotifyBlock` notifies neighbors.
@@ -325,15 +362,19 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 new_state: &state,
                 position: &pos,
                 moved_by_piston,
+                flags,
             });
         }
-        if let Some(new_block) = self.palette.get(state) {
+        if (flags & UPDATE_SKIP_ON_PLACE) == 0
+            && let Some(new_block) = self.palette.get(state)
+        {
             new_block.on_place(OnPlaceArgs {
                 cluster: self,
                 state: &state,
                 old_state: &old_state,
                 position: &pos,
                 moved_by_piston,
+                flags,
             });
         }
 
@@ -342,6 +383,57 @@ impl<'block, const N: usize> Cluster<'block, N> {
         }
 
         true
+    }
+
+    /// `BlockState#is(Block)`: whether two states share a block implementation.
+    /// Compares the trait-object pointers like [`Cluster::tick_block`]'s
+    /// scheduled-tick check; unregistered states only match themselves.
+    pub fn same_block(&self, a: BlockState, b: BlockState) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.palette.get(a), self.palette.get(b)) {
+            (Some(a), Some(b)) => core::ptr::eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Runs the entity's `preRemoveSideEffects` with the entity moved out of
+    /// its slot, then marks it removed and puts it back for the next pass to
+    /// drop. Slot indices stay valid across the call: only the block-entity
+    /// pass removes slots, and it never runs reentrantly.
+    fn pre_remove_block_entity(&mut self, pos: BlockPos, old_state: &BlockState) {
+        for i in 0..self.block_entities.len() {
+            let Some(entity) = self.block_entities[i].as_ref() else {
+                continue;
+            };
+            if entity.is_removed() || entity.pos() != pos {
+                continue;
+            }
+            let mut entity = self.block_entities[i].take().unwrap();
+            entity.pre_remove_side_effects(PreRemoveSideEffectsArgs {
+                cluster: self,
+                state: old_state,
+                position: &pos,
+            });
+            entity.set_removed();
+            self.block_entities[i] = Some(entity);
+            return;
+        }
+        if let Some(index) = self
+            .pending_block_entities
+            .iter()
+            .position(|entity| !entity.is_removed() && entity.pos() == pos)
+        {
+            let mut entity = self.pending_block_entities.remove(index);
+            entity.pre_remove_side_effects(PreRemoveSideEffectsArgs {
+                cluster: self,
+                state: old_state,
+                position: &pos,
+            });
+            entity.set_removed();
+            self.pending_block_entities.push(entity);
+        }
     }
 
     /// `Level#removeBlock`.
@@ -567,6 +659,90 @@ impl<'block, const N: usize> Cluster<'block, N> {
         self.block_ticks.len()
     }
 
+    /// `Level#blockEvent` / `ServerLevel#blockEvent`: queue a block event to
+    /// run on a later tick. Identical events (same position, block type and
+    /// parameters) are queued once, like vanilla's `ObjectLinkedOpenHashSet`.
+    pub fn add_block_event(&mut self, pos: BlockPos, block: BlockState, id: i32, param: i32) {
+        let duplicate = self.block_events.iter().any(|event| {
+            event.pos == pos
+                && event.id == id
+                && event.param == param
+                && self.same_block(event.block, block)
+        });
+        if !duplicate {
+            self.block_events.push(BlockEventData {
+                pos,
+                block,
+                id,
+                param,
+            });
+        }
+    }
+
+    /// Number of pending block events.
+    pub fn pending_block_events(&self) -> usize {
+        self.block_events.len()
+    }
+
+    /// Number of live block entities (registered and pending), for callers
+    /// that settle the world until every transient entity finishes.
+    pub fn block_entity_count(&self) -> usize {
+        self.block_entities
+            .iter()
+            .filter_map(|slot| slot.as_deref())
+            .filter(|entity| !entity.is_removed())
+            .count()
+            + self
+                .pending_block_entities
+                .iter()
+                .filter(|entity| !entity.is_removed())
+                .count()
+    }
+
+    /// `ServerLevel#isHandlingTick`: true while the scheduled-tick and
+    /// block-event passes run, false for the entity/block-entity passes and
+    /// outside `tick`.
+    pub fn is_handling_tick(&self) -> bool {
+        self.handling_tick
+    }
+
+    /// `ServerLevel#runBlockEvents`: drain the queue, running events queued
+    /// during the pass in the same pass. Events whose chunk is not loaded for
+    /// block ticking are rescheduled for the next tick.
+    fn run_block_events(&mut self) {
+        let mut reschedule = Vec::new();
+        while !self.block_events.is_empty() {
+            let event = self.block_events.remove(0);
+            if self.should_tick_blocks_at(event.pos) {
+                self.do_block_event(event);
+            } else {
+                reschedule.push(event);
+            }
+        }
+        self.block_events.extend(reschedule);
+    }
+
+    /// `ServerLevel#doBlockEvent`: re-read the state and only dispatch when it
+    /// still belongs to the event's block, like `BlockState#is(Block)`.
+    fn do_block_event(&mut self, event: BlockEventData) {
+        let Some(state) = self.get_block_state(event.pos) else {
+            return;
+        };
+        if !self.same_block(state, event.block) {
+            return;
+        }
+        let Some(block) = self.palette.get(state) else {
+            return;
+        };
+        block.trigger_event(TriggerEventArgs {
+            cluster: self,
+            state: &state,
+            position: &event.pos,
+            id: event.id,
+            param: event.param,
+        });
+    }
+
     /// Drops torch toggles older than `RECENT_TOGGLE_TIMER`, like the prune
     /// loop at the top of `RedstoneTorchBlock#tick`.
     pub fn prune_torch_toggles(&mut self) {
@@ -698,8 +874,9 @@ impl<'block, const N: usize> Cluster<'block, N> {
     pub fn tick(&mut self) {
         // `ServerLevel#tick` advances the game time, then handles pending ticks
         // before ticking the chunk source, block events, entities and block
-        // entities.
+        // entities. `handlingTick` stays true through the block-event pass.
         self.game_time = self.game_time.saturating_add(1);
+        self.handling_tick = true;
         // `LevelTicks` gates collection on its `tickCheck`
         // (`ServerLevel#isPositionTickingWithEntitiesLoaded`): a scheduled tick
         // in a loaded-but-lazy chunk is not collected and stays pending, with
@@ -727,10 +904,11 @@ impl<'block, const N: usize> Cluster<'block, N> {
         // There is no fluid state/registry in this crate yet, so there is
         // nothing to dispatch here.
         //
-        // `ServerLevel#tick` runs the chunk source, block events and entities
-        // between the scheduled ticks and `Level#tickBlockEntities`; none of
-        // those systems exist here yet, so the block-entity pass follows the
-        // scheduled ticks directly.
+        // `ServerLevel#tick` runs the chunk source and entities between the
+        // block events and `Level#tickBlockEntities`; neither system exists
+        // here yet, so the block-entity pass follows the block events directly.
+        self.run_block_events();
+        self.handling_tick = false;
         self.tick_block_entities();
     }
 

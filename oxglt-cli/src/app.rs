@@ -349,15 +349,20 @@ impl App {
         }
     }
 
-    /// Ticks until no block ticks remain pending, capped so clocks terminate.
+    /// Ticks until no block ticks, block events or block entities remain
+    /// pending, capped so clocks terminate.
     pub fn settle(&mut self) {
         let mut count = 0;
-        while self.cluster.pending_block_ticks() > 0 && count < MAX_SETTLE_TICKS {
+        while (self.cluster.pending_block_ticks() > 0
+            || self.cluster.pending_block_events() > 0
+            || self.cluster.block_entity_count() > 0)
+            && count < MAX_SETTLE_TICKS
+        {
             self.cluster.tick();
             count += 1;
         }
         let pending = self.cluster.pending_block_ticks();
-        if pending == 0 {
+        if pending == 0 && self.cluster.pending_block_events() == 0 {
             self.log(format!("settled after {count} ticks"));
         } else {
             self.log(format!("cap reached: {count} ticks, {pending} left"));
@@ -432,12 +437,15 @@ impl App {
         self.select(BlockKind::ALL[next]);
     }
 
-    /// Rotates the placement facing. The observer cycles all six directions;
-    /// the other directional blocks rotate clockwise in the horizontal plane.
-    /// With a non-directional block selected, `r` picks the wall torch first,
-    /// preserving the original behavior.
+    /// Rotates the placement facing. The observer and pistons cycle all six
+    /// directions; the other directional blocks rotate clockwise in the
+    /// horizontal plane. With a non-directional block selected, `r` picks the
+    /// wall torch first, preserving the original behavior.
     fn rotate_facing(&mut self) {
-        if self.selected == BlockKind::Observer {
+        if matches!(
+            self.selected,
+            BlockKind::Observer | BlockKind::Piston | BlockKind::StickyPiston
+        ) {
             self.facing = rotate_all(self.facing);
         } else {
             if !self.selected.is_directional() {
@@ -518,8 +526,8 @@ impl App {
             KeyCode::Char('R') => self.reset(),
             KeyCode::Tab => self.cycle_selection(true),
             KeyCode::BackTab => self.cycle_selection(false),
-            KeyCode::Char(c @ '1'..='7') => {
-                self.select(BlockKind::from_key(c).expect("digit in range"));
+            KeyCode::Char(c @ ('1'..='9' | '0' | 'y')) => {
+                self.select(BlockKind::from_key(c).expect("key in range"));
             }
             _ => {}
         }

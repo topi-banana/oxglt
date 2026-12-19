@@ -2,6 +2,35 @@ use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
 use crate::cluster::Cluster;
 
+/// `Block.UPDATE_*` flags (26.3), passed to [`Cluster::set_block`].
+pub const UPDATE_NEIGHBORS: u32 = 1;
+pub const UPDATE_CLIENTS: u32 = 2;
+pub const UPDATE_INVISIBLE: u32 = 4;
+pub const UPDATE_IMMEDIATE: u32 = 8;
+pub const UPDATE_KNOWN_SHAPE: u32 = 16;
+pub const UPDATE_SUPPRESS_DROPS: u32 = 32;
+pub const UPDATE_MOVE_BY_PISTON: u32 = 64;
+pub const UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE: u32 = 128;
+pub const UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS: u32 = 256;
+pub const UPDATE_SKIP_ON_PLACE: u32 = 512;
+
+/// `net.minecraft.world.level.material.PushReaction`: how a block reacts to
+/// being pushed by a piston. The 26.3 release renames `NORMAL` to `PUSH_PULL`
+/// and `BLOCK` to `IMMOVEABLE`; the behavior is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushReaction {
+    /// Pushable (and pullable by sticky pistons).
+    Normal,
+    /// Broken when a piston pushes it.
+    Destroy,
+    /// Immovable: blocks the piston entirely.
+    Block,
+    /// Ignored by pistons (used by entities; blocks fall through to pushable).
+    Ignore,
+    /// Only pushable along its connection direction.
+    PushOnly,
+}
+
 /// A block implementation, mirroring the server-side hooks of Minecraft's
 /// `BlockBehaviour`. Every hook defaults to the vanilla no-op so blocks only
 /// override what they need.
@@ -63,6 +92,24 @@ pub trait Block<const N: usize> {
             position: args.position,
         })
     }
+
+    /// `BlockBehaviour#getPistonPushReaction`.
+    fn piston_push_reaction(&self, _state: BlockState) -> PushReaction {
+        PushReaction::Normal
+    }
+
+    /// `BlockBehaviour#hasBlockEntity`: whether states of this block own a
+    /// block entity. Pistons cannot push such blocks.
+    fn has_block_entity(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockBehaviour#triggerEvent`: a block event queued through
+    /// [`Cluster::add_block_event`] fires here on a later tick. Returns
+    /// whether the event ran (vanilla broadcasts it to clients on `true`).
+    fn trigger_event(&self, _args: TriggerEventArgs<'_, '_, N>) -> bool {
+        false
+    }
 }
 
 pub struct OnPlaceArgs<'a, 'block, const N: usize> {
@@ -71,6 +118,8 @@ pub struct OnPlaceArgs<'a, 'block, const N: usize> {
     pub old_state: &'a BlockState,
     pub position: &'a BlockPos,
     pub moved_by_piston: bool,
+    /// The raw `Level#setBlock` flags, for hooks that gate on them.
+    pub flags: u32,
 }
 
 pub struct OnRemoveArgs<'a, 'block, const N: usize> {
@@ -79,6 +128,8 @@ pub struct OnRemoveArgs<'a, 'block, const N: usize> {
     pub new_state: &'a BlockState,
     pub position: &'a BlockPos,
     pub moved_by_piston: bool,
+    /// The raw `Level#setBlock` flags, for hooks that gate on them.
+    pub flags: u32,
 }
 
 pub struct NeighborChangedArgs<'a, 'block, const N: usize> {
@@ -126,4 +177,16 @@ pub struct SignalArgs<'a, const N: usize> {
     /// matching vanilla's `getSignal`/`getDirectSignal` `Direction` argument
     /// (the same value `getBestNeighborSignal` passes for each neighbor).
     pub direction: Direction,
+}
+
+/// Arguments for [`Block::trigger_event`], mirroring
+/// `BlockBehaviour#triggerEvent(BlockState, Level, BlockPos, int, int)`.
+pub struct TriggerEventArgs<'a, 'block, const N: usize> {
+    pub cluster: &'a mut Cluster<'block, N>,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
+    /// The event id (`b0`, e.g. `PistonBaseBlock.TRIGGER_EXTEND`).
+    pub id: i32,
+    /// The event parameter (`b1`, e.g. the facing's 3D data value).
+    pub param: i32,
 }

@@ -115,6 +115,10 @@ impl<const N: usize> BlockEntity<N> for TestEntity<N> {
         self.valid_state.is_none_or(|valid| valid == state)
     }
 
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
     fn tick(&mut self, args: BlockEntityTickArgs<'_, '_, N>) {
         self.ticks += 1;
         self.log.borrow_mut().push((self.id, self.ticks));
@@ -202,6 +206,10 @@ impl<const N: usize> BlockEntity<N> for SpawnedEntity {
 
     fn clear_removed(&mut self) {
         self.removed = false;
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
     }
 
     fn tick(&mut self, _args: BlockEntityTickArgs<'_, '_, N>) {
@@ -637,4 +645,232 @@ fn an_invalid_block_state_skips_the_tick() {
     cluster.set_block_state(pos, BlockState::new(7)).unwrap();
     cluster.tick();
     assert_eq!(*log.borrow(), [(0, 1)]);
+}
+
+static EVENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static EVENT_LAST: AtomicUsize = AtomicUsize::new(0);
+static EVENT_HANDLING: AtomicUsize = AtomicUsize::new(0);
+
+struct EventBlock;
+
+impl<const N: usize> Block<N> for EventBlock {
+    fn trigger_event(&self, args: crate::block::TriggerEventArgs<'_, '_, N>) -> bool {
+        EVENT_CALLS.fetch_add(1, Ordering::Relaxed);
+        EVENT_LAST.store((args.id * 100 + args.param) as usize, Ordering::Relaxed);
+        EVENT_HANDLING.store(args.cluster.is_handling_tick() as usize, Ordering::Relaxed);
+        // Queue a follow-up event once, to prove same-pass draining.
+        if args.id == 0 {
+            args.cluster
+                .add_block_event(*args.position, *args.state, 1, args.param);
+        }
+        true
+    }
+}
+
+#[test]
+fn block_events_run_on_the_next_tick_and_deduplicate() {
+    EVENT_CALLS.store(0, Ordering::Relaxed);
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(1), &EventBlock);
+    palette.register(BlockState::new(2), &EventBlock);
+    let mut cluster = Cluster::<24>::new(palette);
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+
+    cluster.add_block_event(pos, BlockState::new(1), 0, 3);
+    cluster.add_block_event(pos, BlockState::new(1), 0, 3);
+    assert_eq!(cluster.pending_block_events(), 1);
+    assert_eq!(EVENT_CALLS.load(Ordering::Relaxed), 0);
+
+    cluster.tick();
+    // The id-0 event queues a follow-up id-1 event in the same pass.
+    assert_eq!(EVENT_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(EVENT_LAST.load(Ordering::Relaxed), 103);
+    assert_eq!(cluster.pending_block_events(), 0);
+    // Block events run while `handlingTick` is set.
+    assert_eq!(EVENT_HANDLING.load(Ordering::Relaxed), 1);
+}
+
+static TYPE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct TypeEventBlock;
+
+impl<const N: usize> Block<N> for TypeEventBlock {
+    fn trigger_event(&self, _args: crate::block::TriggerEventArgs<'_, '_, N>) -> bool {
+        TYPE_CALLS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+#[test]
+fn block_events_dispatch_by_block_type_not_state() {
+    TYPE_CALLS.store(0, Ordering::Relaxed);
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(1), &TypeEventBlock);
+    palette.register(BlockState::new(2), &TypeEventBlock);
+    palette.register(BlockState::new(3), &BlockA);
+    let mut cluster = Cluster::<24>::new(palette);
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+    cluster.add_block_event(pos, BlockState::new(1), 0, 0);
+    // A different state of the same block still dispatches.
+    cluster.set_block_state(pos, BlockState::new(2)).unwrap();
+    cluster.tick();
+    assert_eq!(TYPE_CALLS.load(Ordering::Relaxed), 1);
+
+    // A different block drops the event.
+    cluster.set_block_state(pos, BlockState::new(3)).unwrap();
+    cluster.add_block_event(pos, BlockState::new(2), 0, 0);
+    cluster.tick();
+    assert_eq!(TYPE_CALLS.load(Ordering::Relaxed), 1);
+}
+
+static RESCHED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct ReschedEventBlock;
+
+impl<const N: usize> Block<N> for ReschedEventBlock {
+    fn trigger_event(&self, _args: crate::block::TriggerEventArgs<'_, '_, N>) -> bool {
+        RESCHED_CALLS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+#[test]
+fn block_events_in_unloaded_chunks_are_rescheduled() {
+    RESCHED_CALLS.store(0, Ordering::Relaxed);
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(1), &ReschedEventBlock);
+    let mut cluster = Cluster::<24>::new(palette);
+    let pos = BlockPos::new(16, 0, 0);
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+    cluster.remove_chunk(pos.chunk_pos());
+    cluster.add_block_event(pos, BlockState::new(1), 0, 0);
+
+    cluster.tick();
+    assert_eq!(RESCHED_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(cluster.pending_block_events(), 1);
+
+    cluster.get_or_create_chunk(pos.chunk_pos());
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+    cluster.tick();
+    assert_eq!(RESCHED_CALLS.load(Ordering::Relaxed), 1);
+}
+
+static SCHED_HANDLING: AtomicUsize = AtomicUsize::new(0);
+
+struct HandlingBlock;
+
+impl<const N: usize> Block<N> for HandlingBlock {
+    fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
+        SCHED_HANDLING.store(
+            1 + args.cluster.is_handling_tick() as usize,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[test]
+fn handling_tick_is_false_for_the_block_entity_pass() {
+    SCHED_HANDLING.store(0, Ordering::Relaxed);
+    let log = TickLog::default();
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(1), &HandlingBlock);
+    let mut cluster = Cluster::<24>::new(palette);
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+
+    let seen = Rc::new(RefCell::new(None));
+    let action_seen = seen.clone();
+    let mut entity = TestEntity::new(pos, 0, &log);
+    entity.on_tick = Some(Rc::new(RefCell::new(
+        move |cluster: &mut Cluster<'_, 24>, _, _| {
+            *action_seen.borrow_mut() = Some(cluster.is_handling_tick());
+        },
+    )));
+    cluster.add_block_entity(Box::new(entity));
+
+    // A scheduled tick runs while handlingTick is set...
+    cluster.schedule_block_tick_normal(pos, BlockState::new(1), 1);
+    cluster.tick();
+    assert_eq!(SCHED_HANDLING.load(Ordering::Relaxed), 2);
+    // ...but the block-entity pass runs after it clears.
+    assert_eq!(*seen.borrow(), Some(false));
+}
+
+static SIDE_EFFECTS: AtomicUsize = AtomicUsize::new(0);
+
+struct SideEffectEntity {
+    pos: BlockPos,
+    removed: bool,
+}
+
+impl<const N: usize> BlockEntity<N> for SideEffectEntity {
+    fn pos(&self) -> BlockPos {
+        self.pos
+    }
+
+    fn is_removed(&self) -> bool {
+        self.removed
+    }
+
+    fn set_removed(&mut self) {
+        self.removed = true;
+    }
+
+    fn clear_removed(&mut self) {
+        self.removed = false;
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn pre_remove_side_effects(&mut self, _args: PreRemoveSideEffectsArgs<'_, '_, N>) {
+        SIDE_EFFECTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct EntityOwningBlock;
+
+impl<const N: usize> Block<N> for EntityOwningBlock {
+    fn has_block_entity(&self, _state: BlockState) -> bool {
+        true
+    }
+}
+
+#[test]
+fn set_block_runs_side_effects_and_removes_the_old_entity() {
+    SIDE_EFFECTS.store(0, Ordering::Relaxed);
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(1), &EntityOwningBlock);
+    palette.register(BlockState::new(2), &EntityOwningBlock);
+    palette.register(BlockState::new(3), &BlockA);
+    let mut cluster = Cluster::<24>::new(palette);
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+    cluster.add_block_entity(Box::new(SideEffectEntity {
+        pos,
+        removed: false,
+    }));
+
+    // Same-block state change keeps the entity.
+    cluster.set_block(pos, BlockState::new(2), 3);
+    assert_eq!(SIDE_EFFECTS.load(Ordering::Relaxed), 0);
+    assert!(cluster.get_block_entity(pos).is_some());
+
+    // A block-type change runs the side effects and removes the entity.
+    cluster.set_block(pos, BlockState::new(3), 3);
+    assert_eq!(SIDE_EFFECTS.load(Ordering::Relaxed), 1);
+    assert!(cluster.get_block_entity(pos).is_none());
+
+    // Flag 256 skips the side effects but still removes the entity.
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+    cluster.add_block_entity(Box::new(SideEffectEntity {
+        pos,
+        removed: false,
+    }));
+    cluster.set_block(pos, BlockState::new(3), 3 | 256);
+    assert_eq!(SIDE_EFFECTS.load(Ordering::Relaxed), 1);
+    assert!(cluster.get_block_entity(pos).is_none());
 }

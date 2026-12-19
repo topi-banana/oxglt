@@ -2,7 +2,8 @@
 
 use oxglt_core::{
     block::{
-        Block, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, SignalArgs,
+        Block, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, PushReaction,
+        SignalArgs,
     },
     cluster::Cluster,
 };
@@ -118,6 +119,10 @@ impl<const N: usize> Block<N> for WallRedstoneTorchBlock {
 
     fn is_signal_source(&self, _state: BlockState) -> bool {
         true
+    }
+
+    fn piston_push_reaction(&self, _state: BlockState) -> PushReaction {
+        PushReaction::Destroy
     }
 
     fn get_signal(&self, args: SignalArgs<'_, N>) -> i32 {

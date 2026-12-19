@@ -1,7 +1,10 @@
 //! Redstone dust (`RedStoneWireBlock`).
 
 use oxglt_core::{
-    block::{Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, SignalArgs},
+    block::{
+        Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, PushReaction,
+        SignalArgs,
+    },
     cluster::Cluster,
 };
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
@@ -319,6 +322,10 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
 
     fn is_signal_source(&self, _state: BlockState) -> bool {
         true
+    }
+
+    fn piston_push_reaction(&self, _state: BlockState) -> PushReaction {
+        PushReaction::Destroy
     }
 
     fn get_signal(&self, args: SignalArgs<'_, N>) -> i32 {

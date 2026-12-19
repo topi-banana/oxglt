@@ -1,5 +1,9 @@
 //! Rendering: world grid, inspector, log, status bar and help overlay.
 
+use oxglt_blocks::piston::{
+    HONEY, SLIME, head_facing, is_moving_piston, is_piston_base, is_piston_head, is_sticky_piston,
+    piston_extended, piston_facing,
+};
 use oxglt_blocks::redstone::{
     RedstoneSide,
     comparator::{
@@ -146,7 +150,75 @@ fn cell_glyph(state: BlockState) -> (char, Color) {
             observer_color(powered),
         );
     }
+    if is_piston_base(state) {
+        let extended = piston_extended(state);
+        let sticky = is_sticky_piston(state);
+        return (
+            piston_glyph(piston_facing(state), extended),
+            piston_color(sticky, extended),
+        );
+    }
+    if is_piston_head(state) {
+        return (
+            head_glyph(head_facing(state)),
+            piston_color(is_sticky_piston_head(state), false),
+        );
+    }
+    if is_moving_piston(state) {
+        return ('◌', Color::Rgb(150, 150, 160));
+    }
+    if state == SLIME {
+        return ('█', Color::Rgb(126, 200, 110));
+    }
+    if state == HONEY {
+        return ('█', Color::Rgb(228, 168, 60));
+    }
     ('?', Color::Magenta)
+}
+
+/// Whether a head state is the sticky variant (its base type carries over).
+fn is_sticky_piston_head(state: BlockState) -> bool {
+    oxglt_blocks::piston::head_type(state) == oxglt_blocks::piston::PistonType::Sticky
+}
+
+/// Pistons point along FACING (the push direction); extended bases use double
+/// arrows, vertical facings use up/down arrows the plane can draw.
+const fn piston_glyph(facing: Direction, extended: bool) -> char {
+    match (facing, extended) {
+        (Direction::North, false) => '▲',
+        (Direction::North, true) => '⇑',
+        (Direction::South, false) => '▼',
+        (Direction::South, true) => '⇓',
+        (Direction::West, false) => '◄',
+        (Direction::West, true) => '⇐',
+        (Direction::East, false) => '►',
+        (Direction::East, true) => '⇒',
+        (Direction::Up, false) => '↥',
+        (Direction::Up, true) => '⇈',
+        (Direction::Down, false) => '↧',
+        (Direction::Down, true) => '⇊',
+    }
+}
+
+/// The head draws a small arrow along FACING.
+const fn head_glyph(facing: Direction) -> char {
+    match facing {
+        Direction::North => '▴',
+        Direction::South => '▾',
+        Direction::West => '◂',
+        Direction::East => '▸',
+        Direction::Up => '↥',
+        Direction::Down => '↧',
+    }
+}
+
+fn piston_color(sticky: bool, extended: bool) -> Color {
+    match (sticky, extended) {
+        (false, false) => Color::Rgb(176, 142, 104),
+        (false, true) => Color::Rgb(222, 184, 138),
+        (true, false) => Color::Rgb(118, 176, 106),
+        (true, true) => Color::Rgb(156, 222, 138),
+    }
 }
 
 fn torch_color(lit: bool) -> Color {
@@ -316,6 +388,7 @@ fn inspector_widget(app: &App) -> Paragraph<'static> {
             yes_no(app.cluster.will_tick_this_tick(pos, state)).to_string(),
         ),
         kv("pending all", app.cluster.pending_block_ticks().to_string()),
+        kv("events", app.cluster.pending_block_events().to_string()),
         header("World"),
         kv("game time", app.cluster.game_time().to_string()),
         kv("chunks", app.cluster.chunk_count().to_string()),
@@ -370,6 +443,9 @@ fn status_widget(app: &App) -> Paragraph<'static> {
                     )
                 }
                 BlockKind::Observer => observer_glyph(app.facing, false).to_string(),
+                BlockKind::Piston | BlockKind::StickyPiston => {
+                    piston_glyph(app.facing, false).to_string()
+                }
                 _ => String::new(),
             };
             label = format!(" {} {}{} ", kind.key(), kind.name(), suffix);
@@ -427,7 +503,7 @@ fn hints_widget() -> Paragraph<'static> {
 fn render_help(frame: &mut Frame) {
     let area = frame.area();
     let width = 58.min(area.width);
-    let height = 34.min(area.height);
+    let height = 38.min(area.height);
     let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
     frame.render_widget(Clear, popup);
 
@@ -439,10 +515,11 @@ fn render_help(frame: &mut Frame) {
         Line::raw("  Home              jump to x=0, z=0"),
         Line::raw("  mouse             click moves cursor, wheel changes layer"),
         header("Blocks"),
-        Line::raw("  1-7 / Tab         select block"),
+        Line::raw("  1-9, 0, y / Tab   select block"),
         Line::raw("  1 solid · 2 wire · 3 torch · 4 wall torch"),
         Line::raw("  5 repeater · 6 comparator · 7 observer"),
-        Line::raw("  r                 rotate facing (observer: all 6)"),
+        Line::raw("  8 piston · 9 sticky piston · 0 slime · y honey"),
+        Line::raw("  r                 rotate facing (observer/piston: all 6)"),
         Line::raw("  d                 repeater delay (1-4)"),
         Line::raw("  m                 comparator mode (compare/subtract)"),
         Line::raw("  enter / space     place selected block"),
@@ -464,6 +541,9 @@ fn render_help(frame: &mut Frame) {
         Line::raw("  Repeater ▲▼◄►, comparator △▽◁▷, observer ⇑⇓⇐⇒ point"),
         Line::raw("  along signal flow (opposite FACING); bright = powered."),
         Line::raw("  Comparator violet = subtract. Observer up/down: ◉ / ○."),
+        Line::raw("  Piston ▲▼◄► points along FACING (double arrow = extended,"),
+        Line::raw("  green = sticky); ▴▾◂▸ head, ◌ moving block. Slime/honey"),
+        Line::raw("  draw as green/amber █ and stick to pushed neighbors."),
     ];
     frame.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" Help — ? or Esc to close ")),
