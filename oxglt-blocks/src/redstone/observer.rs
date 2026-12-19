@@ -92,11 +92,14 @@ impl<const N: usize> Block<N> for ObserverBlock {
             return;
         }
         // A powered observer placed without a pending tick (e.g. moved by a
-        // piston) is turned off and its output cleared.
+        // piston) is turned off and its output cleared. An unpowered observer
+        // moved by a piston emits a pulse after its usual delay.
         if observer_powered(state) && !cluster.has_scheduled_block_tick(pos, state) {
             let new_state = observer_with_powered(state, false);
             cluster.set_block(pos, new_state, 2);
             diode::notify_powered_change(cluster, pos, new_state, observer_facing(state));
+        } else if args.moved_by_piston && !observer_powered(state) {
+            self.start_signal(cluster, pos, state);
         }
     }
 
