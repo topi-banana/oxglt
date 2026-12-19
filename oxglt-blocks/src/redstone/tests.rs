@@ -512,3 +512,84 @@ fn components_survive_on_sturdy_non_conductor() {
         c.get_block_state(pos(4, 1, 0)).unwrap()
     ));
 }
+
+#[test]
+fn redstone_block_is_weak_power_source_and_non_conductor() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), REDSTONE_BLOCK_STATE, 3);
+
+    let state = c.get_block_state(pos(0, 0, 0)).unwrap();
+    assert!(is_redstone_block(state));
+    assert_eq!(state, redstone_block_state());
+    assert!(c.palette().get(state).unwrap().is_signal_source(state));
+    for direction in Direction::ALL {
+        assert_eq!(c.get_signal(pos(0, 0, 0), direction), 15);
+        assert_eq!(c.get_direct_signal(pos(0, 0, 0), direction), 0);
+        assert!(c.is_face_sturdy(pos(0, 0, 0), state, direction));
+    }
+    assert!(!c.is_redstone_conductor(pos(0, 0, 0), state));
+    assert_eq!(
+        c.palette().get(state).unwrap().piston_push_reaction(state),
+        oxglt_core::block::PushReaction::Normal
+    );
+}
+
+#[test]
+fn redstone_block_powers_adjacent_wire_and_connects_sideways() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), SOLID, 3);
+    c.set_block(pos(0, 1, 0), REDSTONE_BLOCK_STATE, 3);
+    c.set_block(pos(1, 0, 0), SOLID, 3);
+    c.set_block(pos(1, 1, 0), DEFAULT_WIRE, 3);
+
+    let wire = WireState::decode(c.get_block_state(pos(1, 1, 0)).unwrap());
+    assert_eq!(wire.west, RedstoneSide::Side);
+    assert_eq!(wire.power, 15);
+    assert!(!c.is_redstone_conductor(pos(0, 1, 0), REDSTONE_BLOCK_STATE));
+}
+
+#[test]
+fn redstone_block_does_not_power_through_a_conductor() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), REDSTONE_BLOCK_STATE, 3);
+    c.set_block(pos(1, 0, 0), SOLID, 3);
+    c.set_block(pos(1, 1, 0), DEFAULT_WIRE, 3);
+
+    // The solid block beside the redstone block is not strongly powered, so
+    // dust on top of it stays unpowered.
+    assert_eq!(c.get_signal(pos(1, 0, 0), Direction::Up), 0);
+    assert_eq!(power_at(&c, 1), 0);
+}
+
+#[test]
+fn comparator_reads_redstone_block_as_side_input() {
+    let mut c = cluster();
+    for p in [pos(0, 0, 0), pos(1, 0, 0), pos(1, 0, 1), pos(2, 0, 0)] {
+        c.set_block(p, SOLID, 3);
+    }
+    c.set_block(pos(0, 1, 0), torch_state(true), 3); // input (west) = 15
+    c.set_block(pos(1, 1, 1), REDSTONE_BLOCK_STATE, 3); // side (south) = 15
+    c.set_block(
+        pos(1, 1, 0),
+        comparator_state(Direction::West, ComparatorMode::Subtract, false, 0),
+        3,
+    );
+    c.set_block(pos(2, 1, 0), DEFAULT_WIRE, 3);
+    for _ in 0..4 {
+        c.tick();
+    }
+    assert!(!comparator_powered(
+        c.get_block_state(pos(1, 1, 0)).unwrap()
+    ));
+    assert_eq!(power_at(&c, 2), 0);
+}
+
+#[test]
+fn redstone_block_powers_and_turns_off_attached_torch() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), REDSTONE_BLOCK_STATE, 3);
+    c.set_block(pos(0, 1, 0), torch_state(true), 3);
+    c.tick();
+    c.tick();
+    assert!(!torch_lit(c.get_block_state(pos(0, 1, 0)).unwrap()));
+}
