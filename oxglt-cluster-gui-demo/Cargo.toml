@@ -1,0 +1,16 @@
+[package]
+name = "oxglt-cluster-gui-demo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oxglt-blocks.workspace = true
+oxglt-core.workspace = true
+oxglt-util.workspace = true
+
+clap.workspace = true
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
