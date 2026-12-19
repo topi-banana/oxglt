@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use eframe::egui::{self, Color32, Mesh, Painter, Pos2, Rect, Shape, Vec2, pos2};
 
+use oxglt_blocks::piston::{is_moving_piston, moving::entity_at};
 use oxglt_blocks::redstone::wire::{WireState, is_wire, wire_power};
 use oxglt_core::cluster::Cluster;
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
@@ -393,6 +394,30 @@ pub fn draw_world(
                         forward,
                     );
                 }
+            }
+            continue;
+        }
+
+        // A moving-piston block entity carries the block state being moved and
+        // which is rendered client-side in vanilla. Draw that state instead
+        // of the technical moving-piston placeholder block.
+        if is_moving_piston(state)
+            && let Some(entity) = entity_at(cluster, pos)
+            && entity.moved_state != BlockState::AIR
+            && let Some(StateModel { model, rotation }) = textures.state_model(entity.moved_state)
+        {
+            for face in textures.model_faces(&model) {
+                queue_face(
+                    &mut queued,
+                    face,
+                    entity.moved_state,
+                    base,
+                    rotation,
+                    cluster,
+                    pos,
+                    camera,
+                    forward,
+                );
             }
             continue;
         }
@@ -813,7 +838,14 @@ fn item_sprite_key(kind: BlockKind) -> Option<&'static str> {
         BlockKind::Torch | BlockKind::WallTorch => Some("minecraft:block/redstone_torch"),
         BlockKind::Repeater => Some("minecraft:item/repeater"),
         BlockKind::Comparator => Some("minecraft:item/comparator"),
-        BlockKind::Stone | BlockKind::OakPlanks | BlockKind::Bricks | BlockKind::Observer => None,
+        BlockKind::Stone
+        | BlockKind::OakPlanks
+        | BlockKind::Bricks
+        | BlockKind::Observer
+        | BlockKind::Piston
+        | BlockKind::StickyPiston
+        | BlockKind::Slime
+        | BlockKind::Honey => None,
     }
 }
 

@@ -10,7 +10,13 @@ use crate::{
     blocks::{BRICKS, OAK_PLANKS},
     player::RayHit,
 };
-use oxglt_blocks::redstone::wire::is_wire;
+use oxglt_blocks::{
+    piston::{
+        HONEY, SLIME, head_facing, head_type, is_moving_piston, is_piston_base, is_piston_head,
+        is_sticky_piston, piston_extended, piston_facing,
+    },
+    redstone::wire::is_wire,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -284,6 +290,121 @@ fn observer_faces_player_and_pick_block_selects_slot() {
     });
     app.pick_block();
     assert_eq!(app.selected_kind(), BlockKind::Observer);
+}
+
+#[test]
+fn piston_sticky_slime_and_honey_are_placeable_and_pickable() {
+    let (_ctx, mut app) = test_app();
+
+    // Normal piston: placed on a top face, so it faces up.
+    app.select_slot(9);
+    app.target = Some(floor_hit(&app, 5, 5));
+    assert!(app.use_target(false));
+    let placed = state_at(&app, 5, 1, 5);
+    assert!(is_piston_base(placed));
+    assert!(!is_sticky_piston(placed));
+    assert_eq!(piston_facing(placed), Direction::Up);
+
+    // Middle-click picks the piston back into its hotbar slot.
+    app.select_slot(0);
+    app.target = Some(RayHit {
+        pos: BlockPos::new(5, 1, 5),
+        face: Direction::Up,
+        distance: 1.0,
+    });
+    app.pick_block();
+    assert_eq!(app.selected_kind(), BlockKind::Piston);
+
+    // Sticky piston.
+    app.select_slot(10);
+    app.target = Some(floor_hit(&app, 6, 5));
+    assert!(app.use_target(false));
+    let placed = state_at(&app, 6, 1, 5);
+    assert!(is_piston_base(placed));
+    assert!(is_sticky_piston(placed));
+    assert_eq!(piston_facing(placed), Direction::Up);
+
+    // Slime and honey blocks.
+    app.select_slot(11);
+    app.target = Some(floor_hit(&app, 7, 5));
+    assert!(app.use_target(false));
+    assert_eq!(state_at(&app, 7, 1, 5), SLIME);
+    app.select_slot(12);
+    app.target = Some(floor_hit(&app, 8, 5));
+    assert!(app.use_target(false));
+    assert_eq!(state_at(&app, 8, 1, 5), HONEY);
+
+    // Middle-click picks slime and honey as well.
+    app.target = Some(RayHit {
+        pos: BlockPos::new(7, 1, 5),
+        face: Direction::Up,
+        distance: 1.0,
+    });
+    app.pick_block();
+    assert_eq!(app.selected_kind(), BlockKind::Slime);
+    app.target = Some(RayHit {
+        pos: BlockPos::new(8, 1, 5),
+        face: Direction::Up,
+        distance: 1.0,
+    });
+    app.pick_block();
+    assert_eq!(app.selected_kind(), BlockKind::Honey);
+
+    // Slime blocks collide like full blocks, so placing one inside the player
+    // is rejected even though they are not opaque.
+    app.select_slot(11);
+    app.target = Some(floor_hit(&app, 0, 0));
+    assert!(!app.use_target(false));
+    assert_eq!(state_at(&app, 0, 1, 0), BlockState::AIR);
+    assert!(app.log.back().unwrap().text.contains("intersect"));
+}
+
+#[test]
+fn piston_simulation_updates_tracked_blocks_and_settles() {
+    let (_ctx, mut app) = test_app();
+    let support = BlockPos::new(4, 1, 5);
+    app.cluster.set_block_state(support, STONE);
+    app.tracked.insert(support);
+
+    // Place a piston on the east face of the support: it faces east.
+    app.select_slot(9);
+    app.target = Some(RayHit {
+        pos: support,
+        face: Direction::East,
+        distance: 1.0,
+    });
+    assert!(app.use_target(false));
+    let piston_pos = BlockPos::new(5, 1, 5);
+    let placed = state_at(&app, piston_pos.x(), piston_pos.y(), piston_pos.z());
+    assert!(is_piston_base(placed));
+    assert_eq!(piston_facing(placed), Direction::East);
+
+    // Put slime directly in front of the piston.
+    app.select_slot(11);
+    app.target = Some(floor_hit(&app, 6, 5));
+    assert!(app.use_target(false));
+    assert_eq!(state_at(&app, 6, 1, 5), SLIME);
+
+    // Power the piston from the west by replacing the support with a torch.
+    let torch_pos = BlockPos::new(4, 1, 5);
+    app.cluster.set_block(
+        torch_pos,
+        oxglt_blocks::redstone::torch::torch_state(true),
+        3,
+    );
+    assert!(app.cluster.pending_block_events() > 0);
+
+    app.settle();
+    assert!(piston_extended(state_at(&app, 5, 1, 5)));
+    let head = state_at(&app, 6, 1, 5);
+    assert!(is_piston_head(head));
+    assert_eq!(head_facing(head), Direction::East);
+    assert_eq!(head_type(head), oxglt_blocks::piston::PistonType::Default);
+    assert_eq!(state_at(&app, 7, 1, 5), SLIME);
+    assert!(app.tracked.contains(&BlockPos::new(6, 1, 5)));
+    assert!(app.tracked.contains(&BlockPos::new(7, 1, 5)));
+    assert!(!is_moving_piston(state_at(&app, 6, 1, 5)));
+    assert_eq!(app.cluster.block_entity_count(), 0);
 }
 
 #[test]

@@ -7,6 +7,11 @@
 
 use std::collections::HashMap;
 
+use oxglt_blocks::piston::{
+    HONEY, PistonType, SLIME, head_facing, head_short, head_type, is_moving_piston, is_piston_base,
+    is_piston_head, is_sticky_piston, moving_facing, moving_type, piston_extended, piston_facing,
+    piston_state,
+};
 use oxglt_blocks::redstone::{
     RedstoneSide,
     comparator::{
@@ -87,7 +92,7 @@ pub struct StateModel {
 
 // -- Blockstate files -------------------------------------------------------
 
-const BLOCKSTATE_IDS: [&str; 9] = [
+const BLOCKSTATE_IDS: [&str; 15] = [
     "stone",
     "oak_planks",
     "bricks",
@@ -97,6 +102,12 @@ const BLOCKSTATE_IDS: [&str; 9] = [
     "comparator",
     "observer",
     "redstone_wire",
+    "piston",
+    "sticky_piston",
+    "piston_head",
+    "moving_piston",
+    "slime_block",
+    "honey_block",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -378,6 +389,13 @@ fn wire_side_name(side: RedstoneSide) -> &'static str {
     }
 }
 
+fn piston_type_name(ty: PistonType) -> &'static str {
+    match ty {
+        PistonType::Default => "normal",
+        PistonType::Sticky => "sticky",
+    }
+}
+
 fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(String, String)>)> {
     if is_solid_state(state) {
         return Some((solid_model_name(state), Vec::new()));
@@ -456,6 +474,59 @@ fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(Strin
             ],
         ));
     }
+    if is_piston_base(state) {
+        return Some((
+            if is_sticky_piston(state) {
+                "sticky_piston"
+            } else {
+                "piston"
+            },
+            vec![
+                (
+                    "facing".to_string(),
+                    facing_name(piston_facing(state)).to_string(),
+                ),
+                ("extended".to_string(), piston_extended(state).to_string()),
+            ],
+        ));
+    }
+    if is_piston_head(state) {
+        return Some((
+            "piston_head",
+            vec![
+                (
+                    "facing".to_string(),
+                    facing_name(head_facing(state)).to_string(),
+                ),
+                ("short".to_string(), head_short(state).to_string()),
+                (
+                    "type".to_string(),
+                    piston_type_name(head_type(state)).to_string(),
+                ),
+            ],
+        ));
+    }
+    if is_moving_piston(state) {
+        return Some((
+            "moving_piston",
+            vec![
+                (
+                    "facing".to_string(),
+                    facing_name(moving_facing(state)).to_string(),
+                ),
+                (
+                    "type".to_string(),
+                    piston_type_name(moving_type(state)).to_string(),
+                ),
+            ],
+        ));
+    }
+    if state == SLIME {
+        return Some(("slime_block", Vec::new()));
+    }
+    if state == HONEY {
+        return Some(("honey_block", Vec::new()));
+    }
     None
 }
 
@@ -487,7 +558,20 @@ pub fn renderable_states() -> Vec<BlockState> {
         for powered in [false, true] {
             states.push(observer_state(facing, powered));
         }
+        for sticky in [false, true] {
+            for extended in [false, true] {
+                states.push(piston_state(facing, extended, sticky));
+            }
+        }
+        for ty in [PistonType::Default, PistonType::Sticky] {
+            for short in [false, true] {
+                states.push(oxglt_blocks::piston::head_state(facing, ty, short));
+            }
+            states.push(oxglt_blocks::piston::moving_state(facing, ty));
+        }
     }
+    states.push(SLIME);
+    states.push(HONEY);
     states
 }
 
@@ -958,6 +1042,211 @@ fn comparator_model(subtract: bool, powered: bool) -> RawModel {
     }
 }
 
+fn piston_base_model(sticky: bool, extended: bool) -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "platform".to_string(),
+        if sticky {
+            "minecraft:block/piston_top_sticky".to_string()
+        } else {
+            "minecraft:block/piston_top".to_string()
+        },
+    );
+    textures.insert(
+        "side".to_string(),
+        "minecraft:block/piston_side".to_string(),
+    );
+    textures.insert(
+        "bottom".to_string(),
+        "minecraft:block/piston_bottom".to_string(),
+    );
+    textures.insert(
+        "inner".to_string(),
+        "minecraft:block/piston_inner".to_string(),
+    );
+
+    let mut elements = Vec::new();
+    if extended {
+        // The base body retracts 4 px to make room for the extended arm.
+        let mut body_faces = Vec::new();
+        for dir in Direction::ALL {
+            let (texture, cullface) = match dir {
+                Direction::North => ("#inner", Some(dir)),
+                Direction::South => ("#bottom", Some(dir)),
+                _ => ("#side", Some(dir)),
+            };
+            body_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, cullface)));
+        }
+        body_faces.sort_by_key(|(d, _)| *d as u8);
+        elements.push(RawElement {
+            from: [0.0, 0.0, 4.0],
+            to: [16.0, 16.0, 16.0],
+            rotation: None,
+            shade: true,
+            faces: body_faces,
+        });
+        let mut rod_faces = Vec::new();
+        for dir in Direction::ALL {
+            let texture = match dir {
+                Direction::North | Direction::South => "#inner",
+                _ => "#side",
+            };
+            rod_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, None)));
+        }
+        rod_faces.sort_by_key(|(d, _)| *d as u8);
+        elements.push(RawElement {
+            from: [6.0, 6.0, 0.0],
+            to: [10.0, 10.0, 4.0],
+            rotation: None,
+            shade: true,
+            faces: rod_faces,
+        });
+    } else {
+        let mut faces = Vec::new();
+        for dir in Direction::ALL {
+            let (texture, cullface) = match dir {
+                Direction::North => ("#platform", Some(dir)),
+                Direction::South => ("#bottom", Some(dir)),
+                _ => ("#side", Some(dir)),
+            };
+            faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, cullface)));
+        }
+        faces.sort_by_key(|(d, _)| *d as u8);
+        elements.push(RawElement {
+            from: [0.0, 0.0, 0.0],
+            to: [16.0, 16.0, 16.0],
+            rotation: None,
+            shade: true,
+            faces,
+        });
+    }
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(elements),
+    }
+}
+
+fn piston_head_model(sticky: bool, short: bool) -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "platform".to_string(),
+        if sticky {
+            "minecraft:block/piston_top_sticky".to_string()
+        } else {
+            "minecraft:block/piston_top".to_string()
+        },
+    );
+    textures.insert(
+        "side".to_string(),
+        "minecraft:block/piston_side".to_string(),
+    );
+    textures.insert(
+        "inner".to_string(),
+        "minecraft:block/piston_inner".to_string(),
+    );
+
+    let mut plate_faces = Vec::new();
+    for dir in Direction::ALL {
+        let (texture, cullface) = match dir {
+            Direction::North => ("#platform", Some(dir)),
+            _ => ("#side", Some(dir)),
+        };
+        plate_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, cullface)));
+    }
+    plate_faces.sort_by_key(|(d, _)| *d as u8);
+    let plate = RawElement {
+        from: [0.0, 0.0, 0.0],
+        to: [16.0, 16.0, 4.0],
+        rotation: None,
+        shade: true,
+        faces: plate_faces,
+    };
+    let mut rod_faces = Vec::new();
+    for dir in Direction::ALL {
+        let texture = match dir {
+            Direction::North | Direction::South => "#inner",
+            _ => "#side",
+        };
+        rod_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, None)));
+    }
+    rod_faces.sort_by_key(|(d, _)| *d as u8);
+    let rod_end = if short { 12.0 } else { 16.0 };
+    let rod = RawElement {
+        from: [6.0, 6.0, 4.0],
+        to: [10.0, 10.0, rod_end],
+        rotation: None,
+        shade: true,
+        faces: rod_faces,
+    };
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(vec![plate, rod]),
+    }
+}
+
+fn moving_piston_model() -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "inner".to_string(),
+        "minecraft:block/piston_inner".to_string(),
+    );
+    let mut faces = Vec::new();
+    for dir in Direction::ALL {
+        faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], "#inner", None)));
+    }
+    faces.sort_by_key(|(d, _)| *d as u8);
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(vec![RawElement {
+            from: [6.0, 6.0, 6.0],
+            to: [10.0, 10.0, 10.0],
+            rotation: None,
+            shade: true,
+            faces,
+        }]),
+    }
+}
+
+fn honey_block_model() -> RawModel {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "top".to_string(),
+        "minecraft:block/honey_block_top".to_string(),
+    );
+    textures.insert(
+        "bottom".to_string(),
+        "minecraft:block/honey_block_bottom".to_string(),
+    );
+    textures.insert(
+        "side".to_string(),
+        "minecraft:block/honey_block_side".to_string(),
+    );
+    let mut faces = Vec::new();
+    for dir in Direction::ALL {
+        let texture = match dir {
+            Direction::Up => "#top",
+            Direction::Down => "#bottom",
+            _ => "#side",
+        };
+        faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, Some(dir))));
+    }
+    faces.sort_by_key(|(d, _)| *d as u8);
+    RawModel {
+        parent: None,
+        textures,
+        elements: Some(vec![RawElement {
+            from: [0.0, 0.0, 0.0],
+            to: [16.0, 16.0, 16.0],
+            rotation: None,
+            shade: true,
+            faces,
+        }]),
+    }
+}
+
 fn wire_flat_element(
     from: [f32; 3],
     to: [f32; 3],
@@ -1195,6 +1484,17 @@ fn builtin_raw_model(name: &str) -> Option<RawModel> {
         "block/comparator_on" => Some(comparator_model(false, true)),
         "block/comparator_subtract" => Some(comparator_model(true, false)),
         "block/comparator_on_subtract" => Some(comparator_model(true, true)),
+        "block/piston" => Some(piston_base_model(false, false)),
+        "block/piston_extended" => Some(piston_base_model(false, true)),
+        "block/sticky_piston" => Some(piston_base_model(true, false)),
+        "block/sticky_piston_extended" => Some(piston_base_model(true, true)),
+        "block/piston_head" => Some(piston_head_model(false, false)),
+        "block/piston_head_sticky" => Some(piston_head_model(true, false)),
+        "block/piston_head_short" => Some(piston_head_model(false, true)),
+        "block/piston_head_short_sticky" => Some(piston_head_model(true, true)),
+        "block/moving_piston" => Some(moving_piston_model()),
+        "block/slime_block" => Some(cube_all_model("minecraft:block/slime_block")),
+        "block/honey_block" => Some(honey_block_model()),
         "block/redstone_dust_dot" => Some(wire_dot_model()),
         "block/redstone_dust_side" => Some(wire_side_model(false)),
         "block/redstone_dust_side_alt" => Some(wire_side_model(true)),
@@ -1359,6 +1659,17 @@ pub fn required_model_names() -> Vec<String> {
         "block/comparator_on".to_string(),
         "block/comparator_subtract".to_string(),
         "block/comparator_on_subtract".to_string(),
+        "block/piston".to_string(),
+        "block/piston_extended".to_string(),
+        "block/sticky_piston".to_string(),
+        "block/sticky_piston_extended".to_string(),
+        "block/piston_head".to_string(),
+        "block/piston_head_sticky".to_string(),
+        "block/piston_head_short".to_string(),
+        "block/piston_head_short_sticky".to_string(),
+        "block/moving_piston".to_string(),
+        "block/slime_block".to_string(),
+        "block/honey_block".to_string(),
     ];
     for delay in 1..=4 {
         names.push(format!("block/repeater_{delay}tick"));
@@ -1455,21 +1766,67 @@ pub fn state_model(state: BlockState) -> Option<StateModel> {
         } else {
             "block/observer"
         };
-        let facing = observer_facing(state);
-        let rotation = match facing {
-            oxglt_util::direction::Direction::North => ModelRotation::new(0.0, 0.0),
-            oxglt_util::direction::Direction::East => ModelRotation::new(0.0, 90.0),
-            oxglt_util::direction::Direction::South => ModelRotation::new(0.0, 180.0),
-            oxglt_util::direction::Direction::West => ModelRotation::new(0.0, 270.0),
-            oxglt_util::direction::Direction::Up => ModelRotation::new(90.0, 0.0),
-            oxglt_util::direction::Direction::Down => ModelRotation::new(270.0, 0.0),
+        return Some(StateModel {
+            model: model.to_string(),
+            rotation: facing_rotation(observer_facing(state)),
+        });
+    }
+    if is_piston_base(state) {
+        let model = match (is_sticky_piston(state), piston_extended(state)) {
+            (false, false) => "block/piston",
+            (false, true) => "block/piston_extended",
+            (true, false) => "block/sticky_piston",
+            (true, true) => "block/sticky_piston_extended",
         };
         return Some(StateModel {
             model: model.to_string(),
-            rotation,
+            rotation: facing_rotation(piston_facing(state)),
+        });
+    }
+    if is_piston_head(state) {
+        let sticky = head_type(state) == PistonType::Sticky;
+        let short = head_short(state);
+        let model = match (sticky, short) {
+            (false, false) => "block/piston_head",
+            (false, true) => "block/piston_head_short",
+            (true, false) => "block/piston_head_sticky",
+            (true, true) => "block/piston_head_short_sticky",
+        };
+        return Some(StateModel {
+            model: model.to_string(),
+            rotation: facing_rotation(head_facing(state)),
+        });
+    }
+    if is_moving_piston(state) {
+        return Some(StateModel {
+            model: "block/moving_piston".to_string(),
+            rotation: facing_rotation(moving_facing(state)),
+        });
+    }
+    if state == SLIME {
+        return Some(StateModel {
+            model: "block/slime_block".to_string(),
+            rotation: ModelRotation::NONE,
+        });
+    }
+    if state == HONEY {
+        return Some(StateModel {
+            model: "block/honey_block".to_string(),
+            rotation: ModelRotation::NONE,
         });
     }
     None
+}
+
+fn facing_rotation(facing: Direction) -> ModelRotation {
+    match facing {
+        Direction::North => ModelRotation::new(0.0, 0.0),
+        Direction::East => ModelRotation::new(0.0, 90.0),
+        Direction::South => ModelRotation::new(0.0, 180.0),
+        Direction::West => ModelRotation::new(0.0, 270.0),
+        Direction::Up => ModelRotation::new(90.0, 0.0),
+        Direction::Down => ModelRotation::new(270.0, 0.0),
+    }
 }
 
 // -- Baking -----------------------------------------------------------------

@@ -1,5 +1,6 @@
 use super::*;
 use crate::blocks::STONE;
+use oxglt_blocks::piston::{HONEY, SLIME, head_state, moving_state};
 use oxglt_blocks::redstone::{
     comparator::{ComparatorMode, comparator_state},
     observer::observer_state,
@@ -132,6 +133,98 @@ fn repeater_and_comparator_variants_bake() {
             .iter()
             .any(|f| f.texture == "minecraft:block/redstone_torch_off")
     );
+}
+
+#[test]
+fn piston_slime_and_honey_models_bake() {
+    let piston = bake_model(&resolve_model(None, "block/piston").unwrap());
+    assert!(
+        piston
+            .iter()
+            .any(|f| f.texture == "minecraft:block/piston_top")
+    );
+    assert!(
+        piston
+            .iter()
+            .any(|f| f.texture == "minecraft:block/piston_side")
+    );
+    assert!(
+        piston
+            .iter()
+            .any(|f| f.texture == "minecraft:block/piston_bottom")
+    );
+    let extended = bake_model(&resolve_model(None, "block/piston_extended").unwrap());
+    assert!(
+        extended
+            .iter()
+            .any(|f| f.texture == "minecraft:block/piston_inner")
+    );
+    let sticky = bake_model(&resolve_model(None, "block/sticky_piston").unwrap());
+    assert!(
+        sticky
+            .iter()
+            .any(|f| f.texture == "minecraft:block/piston_top_sticky")
+    );
+    for name in [
+        "block/piston_head",
+        "block/piston_head_sticky",
+        "block/piston_head_short",
+        "block/piston_head_short_sticky",
+        "block/moving_piston",
+    ] {
+        let faces = bake_model(&resolve_model(None, name).unwrap());
+        assert!(!faces.is_empty(), "{name}");
+    }
+    let slime = bake_model(&resolve_model(None, "block/slime_block").unwrap());
+    assert_eq!(slime.len(), 6);
+    assert!(
+        slime
+            .iter()
+            .all(|f| f.texture == "minecraft:block/slime_block")
+    );
+    let honey = bake_model(&resolve_model(None, "block/honey_block").unwrap());
+    assert_eq!(honey.len(), 6);
+    for texture in [
+        "minecraft:block/honey_block_top",
+        "minecraft:block/honey_block_side",
+        "minecraft:block/honey_block_bottom",
+    ] {
+        assert!(honey.iter().any(|f| f.texture == texture), "{texture}");
+    }
+
+    let expected_rotations = [
+        (Direction::North, ModelRotation::new(0.0, 0.0)),
+        (Direction::East, ModelRotation::new(0.0, 90.0)),
+        (Direction::South, ModelRotation::new(0.0, 180.0)),
+        (Direction::West, ModelRotation::new(0.0, 270.0)),
+        (Direction::Up, ModelRotation::new(90.0, 0.0)),
+        (Direction::Down, ModelRotation::new(270.0, 0.0)),
+    ];
+    for (facing, rot) in expected_rotations {
+        let m = state_model(piston_state(facing, false, false)).unwrap();
+        assert_eq!(m.model, "block/piston");
+        assert_eq!(m.rotation, rot);
+        let m = state_model(piston_state(facing, true, true)).unwrap();
+        assert_eq!(m.model, "block/sticky_piston_extended");
+        assert_eq!(m.rotation, rot);
+        let m = state_model(head_state(
+            facing,
+            oxglt_blocks::piston::PistonType::Sticky,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(m.model, "block/piston_head_sticky");
+        assert_eq!(m.rotation, rot);
+        let m = state_model(moving_state(
+            facing,
+            oxglt_blocks::piston::PistonType::Default,
+        ))
+        .unwrap();
+        assert_eq!(m.model, "block/moving_piston");
+        assert_eq!(m.rotation, rot);
+    }
+    assert_eq!(state_model(SLIME).unwrap().model, "block/slime_block");
+    assert_eq!(state_model(HONEY).unwrap().model, "block/honey_block");
 }
 
 #[test]

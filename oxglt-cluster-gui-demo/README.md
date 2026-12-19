@@ -74,12 +74,18 @@ Supported blocks and textures:
 | 7 | Redstone Repeater | `repeater_1tick..4tick[_on][_locked]`, `item/repeater` |
 | 8 | Redstone Comparator | `comparator[_on][_subtract]`, `item/comparator` |
 | 9 | Observer | `observer[_on]` six-face cube |
+| 10 (`0`) | Piston | `piston[_extended]`, `piston_top`, `piston_side`, `piston_bottom`, `piston_inner` |
+| 11 (`y`) | Sticky Piston | `sticky_piston[_extended]`, `piston_top_sticky` |
+| 12 (`u`) | Slime Block | `slime_block` |
+| 13 (`i`) | Honey Block | `honey_block` (`honey_block_top/side/bottom`) |
 
 The redstone dust renders with vanilla multipart connection models and the
-vanilla power-level color; torches, repeaters, comparators, observers and
-solid cubes use the pack's PNGs. Flat items use their vanilla item sprites
-(`item/redstone`, `item/repeater`, `item/comparator`, block texture for
-torches); cubes use isometric model icons.
+vanilla power-level color; torches, repeaters, comparators, observers,
+pistons, slime/honey blocks and solid cubes use the pack's PNGs. Piston heads
+and moving-piston block entities render the piston arm and the block being
+moved while a piston extends or retracts. Flat items use their vanilla item
+sprites (`item/redstone`, `item/repeater`, `item/comparator`, block texture
+for torches); cubes use isometric model icons.
 
 ## Controls
 
@@ -96,18 +102,23 @@ torches); cubes use isometric model icons.
 - Left click — break targeted block (hold to repeat)
 - Right click — place selected block; on a repeater cycles delay 1–4; on a
   comparator toggles compare/subtract; sneak to bypass block interaction
-- Middle click — pick targeted block into the hotbar
-- `1`–`9` / mouse wheel — select hotbar slot
+- Middle click — pick targeted block into the hotbar (including pistons,
+  piston heads, slime and honey blocks)
+- `1`–`9`, `0`, `Y`, `U`, `I` / mouse wheel — select hotbar slot
 - Selecting a torch and right-clicking a side face places a wall torch
 - Repeaters/comparators face away from the player like vanilla; observers face
   the player (including up/down when looking vertically)
+- Pistons and sticky pistons face the clicked block face (top face → up,
+  side face → outward); power them with redstone torches or wire to extend
+  and retract. Slime and honey blocks drag adjacent blocks like vanilla.
 
 **Cluster simulation**
 
 - `P` — play/pause auto-tick
 - `t` / `T` / `.` — step 1 game tick
 - `Shift+T` — step 20 ticks
-- `F` — settle until no pending block ticks
+- `F` — settle until no pending block ticks, block events or moving-piston
+  block entities remain
 - `+` / `-` — auto-tick speed 1–120 tps
 - `Ctrl+R` — reset world and regenerate the floor
 

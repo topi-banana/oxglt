@@ -1,6 +1,11 @@
 //! Block catalog for the GUI demo: the hotbar items, the engine palette and
 //! helpers for describing block states shown in the HUD.
 
+use oxglt_blocks::piston::{
+    HONEY, PistonType, SLIME, head_facing, head_short, head_type, is_moving_piston, is_piston_base,
+    is_piston_head, is_sticky_piston, moving_facing, moving_type, piston_extended, piston_facing,
+    piston_state,
+};
 use oxglt_blocks::redstone::{
     RedstoneSide,
     comparator::{
@@ -80,7 +85,14 @@ pub const fn is_solid_state(state: BlockState) -> bool {
 
 /// Whether `state` is a full opaque cube that hides adjacent block faces.
 pub fn is_opaque_cube(state: BlockState) -> bool {
-    is_solid_state(state) || is_observer(state)
+    is_solid_state(state) || is_observer(state) || is_piston_base(state)
+}
+
+/// Whether `state` is a full cube that blocks player movement and placement.
+/// Slime and honey are translucent for rendering but still collide like full
+/// blocks.
+pub fn is_full_cube(state: BlockState) -> bool {
+    is_opaque_cube(state) || is_piston_head(state) || state == SLIME || state == HONEY
 }
 
 /// Resource-pack model name for a solid conductor state.
@@ -105,11 +117,16 @@ pub enum BlockKind {
     Repeater,
     Comparator,
     Observer,
+    Piston,
+    StickyPiston,
+    Slime,
+    Honey,
 }
 
 impl BlockKind {
-    /// Hotbar order. Slots are addressed by keys `1` through `9`.
-    pub const ALL: [BlockKind; 9] = [
+    /// Hotbar order. Slots 1-9 use the digit keys; the remaining items use
+    /// `0`, `y`, `u` and `i`.
+    pub const ALL: [BlockKind; 13] = [
         BlockKind::Stone,
         BlockKind::OakPlanks,
         BlockKind::Bricks,
@@ -119,9 +136,13 @@ impl BlockKind {
         BlockKind::Repeater,
         BlockKind::Comparator,
         BlockKind::Observer,
+        BlockKind::Piston,
+        BlockKind::StickyPiston,
+        BlockKind::Slime,
+        BlockKind::Honey,
     ];
 
-    /// The digit key that selects this hotbar slot.
+    /// The key label that selects this hotbar slot.
     pub const fn key(self) -> char {
         match self {
             BlockKind::Stone => '1',
@@ -133,10 +154,13 @@ impl BlockKind {
             BlockKind::Repeater => '7',
             BlockKind::Comparator => '8',
             BlockKind::Observer => '9',
+            BlockKind::Piston => '0',
+            BlockKind::StickyPiston => 'y',
+            BlockKind::Slime => 'u',
+            BlockKind::Honey => 'i',
         }
     }
 
-    #[allow(dead_code)]
     pub const fn from_key(key: char) -> Option<BlockKind> {
         match key {
             '1' => Some(BlockKind::Stone),
@@ -148,6 +172,10 @@ impl BlockKind {
             '7' => Some(BlockKind::Repeater),
             '8' => Some(BlockKind::Comparator),
             '9' => Some(BlockKind::Observer),
+            '0' => Some(BlockKind::Piston),
+            'y' | 'Y' => Some(BlockKind::StickyPiston),
+            'u' | 'U' => Some(BlockKind::Slime),
+            'i' | 'I' => Some(BlockKind::Honey),
             _ => None,
         }
     }
@@ -163,6 +191,10 @@ impl BlockKind {
             BlockKind::Repeater => "Redstone Repeater",
             BlockKind::Comparator => "Redstone Comparator",
             BlockKind::Observer => "Observer",
+            BlockKind::Piston => "Piston",
+            BlockKind::StickyPiston => "Sticky Piston",
+            BlockKind::Slime => "Slime Block",
+            BlockKind::Honey => "Honey Block",
         }
     }
 
@@ -179,12 +211,15 @@ impl BlockKind {
             BlockKind::Repeater => "repeater_1tick",
             BlockKind::Comparator => "comparator",
             BlockKind::Observer => "observer",
+            BlockKind::Piston => "piston",
+            BlockKind::StickyPiston => "sticky_piston",
+            BlockKind::Slime => "slime_block",
+            BlockKind::Honey => "honey_block",
         }
     }
 
     /// The state placed for this selection. Directional blocks use `facing`;
     /// the repeater uses `delay` and the comparator `mode`.
-    #[allow(dead_code)]
     pub const fn state(self, facing: Direction, delay: u8, mode: ComparatorMode) -> BlockState {
         match self {
             BlockKind::Stone => STONE,
@@ -196,6 +231,10 @@ impl BlockKind {
             BlockKind::Repeater => repeater_state(facing, delay, false, false),
             BlockKind::Comparator => comparator_state(facing, mode, false, 0),
             BlockKind::Observer => observer_state(facing, false),
+            BlockKind::Piston => piston_state(facing, false, false),
+            BlockKind::StickyPiston => piston_state(facing, false, true),
+            BlockKind::Slime => SLIME,
+            BlockKind::Honey => HONEY,
         }
     }
 }
@@ -221,6 +260,26 @@ pub fn kind_for_state(state: BlockState) -> Option<BlockKind> {
         Some(BlockKind::Comparator)
     } else if is_observer(state) {
         Some(BlockKind::Observer)
+    } else if is_piston_base(state) {
+        Some(if is_sticky_piston(state) {
+            BlockKind::StickyPiston
+        } else {
+            BlockKind::Piston
+        })
+    } else if is_piston_head(state) {
+        Some(match head_type(state) {
+            PistonType::Default => BlockKind::Piston,
+            PistonType::Sticky => BlockKind::StickyPiston,
+        })
+    } else if is_moving_piston(state) {
+        Some(match moving_type(state) {
+            PistonType::Default => BlockKind::Piston,
+            PistonType::Sticky => BlockKind::StickyPiston,
+        })
+    } else if state == SLIME {
+        Some(BlockKind::Slime)
+    } else if state == HONEY {
+        Some(BlockKind::Honey)
     } else {
         None
     }
@@ -248,6 +307,20 @@ pub fn block_name(state: BlockState) -> &'static str {
         "Redstone Comparator"
     } else if is_observer(state) {
         "Observer"
+    } else if is_piston_base(state) {
+        if is_sticky_piston(state) {
+            "Sticky Piston"
+        } else {
+            "Piston"
+        }
+    } else if is_piston_head(state) {
+        "Piston Head"
+    } else if is_moving_piston(state) {
+        "Moving Piston"
+    } else if state == SLIME {
+        "Slime Block"
+    } else if state == HONEY {
+        "Honey Block"
     } else {
         "Unknown Block"
     }
@@ -275,6 +348,20 @@ pub fn short_name(state: BlockState) -> &'static str {
         "comparator"
     } else if is_observer(state) {
         "observer"
+    } else if is_piston_base(state) {
+        if is_sticky_piston(state) {
+            "sticky piston"
+        } else {
+            "piston"
+        }
+    } else if is_piston_head(state) {
+        "piston head"
+    } else if is_moving_piston(state) {
+        "moving"
+    } else if state == SLIME {
+        "slime"
+    } else if state == HONEY {
+        "honey"
     } else {
         "block"
     }
@@ -358,7 +445,36 @@ pub fn describe_state(state: BlockState) -> Vec<String> {
             format!("powered: {}", yes_no(observer_powered(state))),
         ];
     }
+    if is_piston_base(state) {
+        return vec![
+            format!("facing: {}", direction_name(piston_facing(state))),
+            format!("extended: {}", yes_no(piston_extended(state))),
+        ];
+    }
+    if is_piston_head(state) {
+        return vec![
+            format!("facing: {}", direction_name(head_facing(state))),
+            format!("type: {}", piston_type_name(head_type(state))),
+            format!("short: {}", yes_no(head_short(state))),
+        ];
+    }
+    if is_moving_piston(state) {
+        return vec![
+            format!("facing: {}", direction_name(moving_facing(state))),
+            format!("type: {}", piston_type_name(moving_type(state))),
+        ];
+    }
+    if state == SLIME || state == HONEY {
+        return vec!["sticky (piston)".to_string()];
+    }
     vec!["(no properties)".to_string()]
+}
+
+const fn piston_type_name(ty: PistonType) -> &'static str {
+    match ty {
+        PistonType::Default => "normal",
+        PistonType::Sticky => "sticky",
+    }
 }
 
 pub const fn yes_no(value: bool) -> &'static str {

@@ -299,6 +299,12 @@ fn scene_textures_build_builtin_atlas_and_wire_models() {
         "block/repeater_1tick",
         "block/observer",
         "block/comparator",
+        "block/piston",
+        "block/sticky_piston",
+        "block/piston_head",
+        "block/moving_piston",
+        "block/slime_block",
+        "block/honey_block",
     ] {
         assert!(scene.models.contains_key(name), "missing model {name}");
         assert!(!scene.model_faces(name).is_empty(), "empty model {name}");
@@ -395,6 +401,25 @@ fn world_draw_and_outline_run_headlessly() {
                 &scene,
                 BlockKind::Repeater,
             );
+            for (i, kind) in [
+                BlockKind::Piston,
+                BlockKind::StickyPiston,
+                BlockKind::Slime,
+                BlockKind::Honey,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                paint_item_icon(
+                    painter,
+                    Rect::from_min_size(
+                        egui::Pos2::new(180.0 + i as f32 * 52.0, 0.0),
+                        Vec2::splat(48.0),
+                    ),
+                    &scene,
+                    kind,
+                );
+            }
             paint_held_item(
                 painter,
                 Rect::from_min_size(egui::Pos2::new(120.0, 0.0), Vec2::splat(120.0)),

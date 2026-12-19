@@ -12,6 +12,9 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorGrab, Event, FontId, Key, Modifiers, PointerButton,
     Pos2, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
+use oxglt_blocks::piston::{
+    HONEY, SLIME, is_moving_piston, is_piston_base, is_piston_head, piston_state,
+};
 use oxglt_blocks::redstone::{
     comparator::{ComparatorMode, comparator_mode, comparator_with_mode, is_comparator},
     observer::observer_state,
@@ -28,7 +31,7 @@ use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 use crate::{
     blocks::{
         BlockKind, DEFAULT_WIRE, FLOOR_HALF, SECTIONS, STONE, WORLD_HEIGHT, block_name,
-        describe_state, is_opaque_cube, kind_for_state, palette, short_name,
+        describe_state, is_full_cube, kind_for_state, palette, short_name,
     },
     player::{MoveInput, Player, REACH_DISTANCE, RayHit, component_facing, raycast},
     render::scene::{
@@ -519,6 +522,10 @@ impl DemoApp {
             Key::Num7 => self.select_slot(6),
             Key::Num8 => self.select_slot(7),
             Key::Num9 => self.select_slot(8),
+            Key::Num0 => self.select_slot(9),
+            Key::Y => self.select_slot(10),
+            Key::U => self.select_slot(11),
+            Key::I => self.select_slot(12),
             Key::Space => {
                 let now = Instant::now();
                 if let Some(last) = self.last_space_press
@@ -764,6 +771,7 @@ impl DemoApp {
         }
         if self.cluster.remove_block(hit.pos, false) {
             self.tracked.remove(&hit.pos);
+            self.sync_tracked();
             self.log(format!(
                 "removed {} at {}",
                 short_name(old),
@@ -896,6 +904,12 @@ impl DemoApp {
                 let facing = self.player.camera().forward_direction().opposite();
                 (observer_state(facing, false), BlockKind::Observer)
             }
+            BlockKind::Piston => (piston_state(hit.face, false, false), BlockKind::Piston),
+            BlockKind::StickyPiston => {
+                (piston_state(hit.face, false, true), BlockKind::StickyPiston)
+            }
+            BlockKind::Slime => (SLIME, BlockKind::Slime),
+            BlockKind::Honey => (HONEY, BlockKind::Honey),
         };
 
         // Vanilla placement context checks orientation and support before the
@@ -948,7 +962,7 @@ impl DemoApp {
             }
         }
 
-        if is_opaque_cube(state) && block_intersects_player(self, target_pos) {
+        if is_full_cube(state) && block_intersects_player(self, target_pos) {
             self.log("block would intersect the player");
             return false;
         }
@@ -963,6 +977,7 @@ impl DemoApp {
                 short_name(actual),
                 fmt_pos(target_pos)
             ));
+            self.sync_tracked();
             self.update_target();
             true
         } else {
@@ -972,20 +987,63 @@ impl DemoApp {
 
     // -- simulation ---------------------------------------------------------
 
+    fn step_tick(&mut self) {
+        self.cluster.tick();
+        self.sync_tracked();
+    }
+
+    /// Keeps the render set in sync with blocks moved or broken by simulation
+    /// (pistons, redstone updates, block entities). All new blocks appear
+    /// adjacent to a block that existed before the tick, so one neighborhood
+    /// expansion around the tracked set is enough.
+    fn sync_tracked(&mut self) {
+        let mut snapshot: Vec<(BlockPos, bool)> = Vec::with_capacity(self.tracked.len());
+        for &pos in &self.tracked {
+            let state = self.cluster.get_block_state(pos).unwrap_or(BlockState::AIR);
+            let piston = is_piston_base(state) || is_piston_head(state) || is_moving_piston(state);
+            snapshot.push((pos, piston));
+        }
+        let expand = snapshot.iter().any(|(_, piston)| *piston);
+        for (pos, _) in snapshot {
+            let state = self.cluster.get_block_state(pos).unwrap_or(BlockState::AIR);
+            if state == BlockState::AIR {
+                self.tracked.remove(&pos);
+            } else if expand {
+                for dir in Direction::ALL {
+                    let neighbor = pos.relative(dir);
+                    if self
+                        .cluster
+                        .get_block_state(neighbor)
+                        .is_some_and(|state| state != BlockState::AIR)
+                    {
+                        self.tracked.insert(neighbor);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn tick(&mut self, count: u64) {
         for _ in 0..count {
-            self.cluster.tick();
+            self.step_tick();
         }
     }
 
     pub fn settle(&mut self) {
         let mut count = 0;
-        while self.cluster.pending_block_ticks() > 0 && count < MAX_SETTLE_TICKS {
-            self.cluster.tick();
+        while (self.cluster.pending_block_ticks() > 0
+            || self.cluster.pending_block_events() > 0
+            || self.cluster.block_entity_count() > 0)
+            && count < MAX_SETTLE_TICKS
+        {
+            self.step_tick();
             count += 1;
         }
         let pending = self.cluster.pending_block_ticks();
-        if pending == 0 {
+        if pending == 0
+            && self.cluster.pending_block_events() == 0
+            && self.cluster.block_entity_count() == 0
+        {
             self.log(format!("settled after {count} ticks"));
         } else {
             self.log(format!("cap reached: {count} ticks, {pending} left"));
@@ -1014,7 +1072,7 @@ impl DemoApp {
         }
         let mut ticks = 0;
         while now >= self.next_tick && ticks < 64 {
-            self.cluster.tick();
+            self.step_tick();
             self.next_tick += self.tick_period();
             ticks += 1;
         }

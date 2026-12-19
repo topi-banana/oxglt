@@ -111,21 +111,22 @@ impl DemoApp {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .collapsible(false)
             .resizable(false)
-            .default_width(520.0)
+            .default_width(720.0)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Held: {}   •   1-9 / scroll / click an item to select",
+                        "Held: {}   •   1-9 / 0 / Y U I / scroll / click an item to select",
                         self.selected_kind().name()
                     ))
                     .size(13.0)
                     .color(Color32::from_rgb(195, 202, 214)),
                 );
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     for (i, kind) in BlockKind::ALL.iter().enumerate() {
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::splat(50.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
                         let selected = i == self.selected_slot;
                         let fill = if selected {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 48)
@@ -478,9 +479,11 @@ impl DemoApp {
                             "Right click        place selected block / use component",
                             "Right click        cycle repeater delay, toggle comparator mode",
                             "Middle click       pick targeted block into the hotbar",
-                            "1-9 / mouse wheel  select hotbar slot",
+                            "1-9 / 0 / Y U I / mouse wheel  select hotbar slot",
                             "Torch on a side    automatically places a wall torch",
                             "Observer faces the player when placed; repeaters face away",
+                            "Pistons face the clicked face; power them with redstone",
+                            "Slime and honey blocks drag adjacent blocks when pushed",
                         ],
                     ),
                     (
@@ -489,7 +492,7 @@ impl DemoApp {
                             "P                  play / pause auto-tick",
                             "t / T / .          step 1 game tick",
                             "Shift+T            step 20 game ticks",
-                            "F                  settle until no pending block ticks",
+                            "F                  settle until no pending ticks/events/entities",
                             "+ / -              auto-tick speed (1-120 tps)",
                             "Ctrl+R             reset world and regenerate the floor",
                         ],

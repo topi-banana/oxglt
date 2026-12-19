@@ -5,7 +5,7 @@ use oxglt_core::cluster::Cluster;
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
 use crate::{
-    blocks::{SECTIONS, WORLD_HEIGHT, is_opaque_cube},
+    blocks::{SECTIONS, WORLD_HEIGHT, is_full_cube},
     render::math::{Camera, Vec3, nearest_direction},
 };
 
@@ -259,7 +259,7 @@ fn collision_limits(
                     continue;
                 }
                 let state = cluster.get_block_state(block).unwrap_or(BlockState::AIR);
-                if !is_opaque_cube(state) {
+                if !is_full_cube(state) {
                     continue;
                 }
                 let bx = x as f32;

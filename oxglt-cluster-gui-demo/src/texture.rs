@@ -472,6 +472,128 @@ pub fn fallback_texture(resloc: &str) -> TextureImage {
             }
             img
         }
+        "piston_top" | "piston_top_sticky" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [176, 140, 88], 47);
+            for i in 0..16 {
+                put(&mut img, i, 0, [92, 68, 42, 255]);
+                put(&mut img, i, 15, [92, 68, 42, 255]);
+                put(&mut img, 0, i, [92, 68, 42, 255]);
+                put(&mut img, 15, i, [92, 68, 42, 255]);
+            }
+            // wooden plate seams
+            for i in 1..15 {
+                set16(&mut img, i, 5, [130, 100, 58, 255]);
+                set16(&mut img, i, 10, [130, 100, 58, 255]);
+            }
+            if name == "piston_top_sticky" {
+                set16_rect(&mut img, 3, 3, 13, 13, [122, 190, 84, 255]);
+                set16_rect(&mut img, 4, 4, 12, 12, [150, 214, 104, 255]);
+                for (x, y) in [(4, 5), (11, 4), (5, 11), (10, 10), (8, 7)] {
+                    set16(&mut img, x, y, [196, 236, 140, 255]);
+                }
+            }
+            img
+        }
+        "piston_side" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [120, 118, 112], 53);
+            for i in 0..16 {
+                put(&mut img, i, 0, [58, 56, 54, 255]);
+                put(&mut img, i, 15, [58, 56, 54, 255]);
+                put(&mut img, 0, i, [58, 56, 54, 255]);
+                put(&mut img, 15, i, [58, 56, 54, 255]);
+            }
+            for x in 2..14 {
+                for y in 2..5 {
+                    put(&mut img, x, y, [160, 126, 78, 255]);
+                }
+                for y in 11..14 {
+                    put(&mut img, x, y, [160, 126, 78, 255]);
+                }
+            }
+            img
+        }
+        "piston_bottom" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [92, 90, 86], 59);
+            for i in 0..16 {
+                put(&mut img, i, 0, [48, 46, 44, 255]);
+                put(&mut img, i, 15, [48, 46, 44, 255]);
+                put(&mut img, 0, i, [48, 46, 44, 255]);
+                put(&mut img, 15, i, [48, 46, 44, 255]);
+            }
+            set16_rect(&mut img, 6, 6, 10, 10, [66, 64, 60, 255]);
+            img
+        }
+        "piston_inner" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [96, 82, 66], 61);
+            for y in 0..16 {
+                set16_rect(&mut img, 6, y, 10, y + 1, [132, 112, 86, 255]);
+            }
+            for i in 0..16 {
+                put(&mut img, i, 0, [58, 48, 38, 255]);
+                put(&mut img, i, 15, [58, 48, 38, 255]);
+            }
+            img
+        }
+        "slime_block" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [112, 198, 92], 67);
+            for i in 0..16 {
+                let shade = if (i / 2) % 2 == 0 {
+                    [132, 214, 104]
+                } else {
+                    [96, 178, 78]
+                };
+                put(&mut img, i, 0, [shade[0], shade[1], shade[2], 255]);
+                put(&mut img, i, 15, [shade[0], shade[1], shade[2], 255]);
+                put(&mut img, 0, i, [shade[0], shade[1], shade[2], 255]);
+                put(&mut img, 15, i, [shade[0], shade[1], shade[2], 255]);
+            }
+            for (x, y) in [
+                (4, 4),
+                (5, 4),
+                (4, 5),
+                (11, 5),
+                (12, 5),
+                (11, 6),
+                (6, 11),
+                (10, 10),
+            ] {
+                set16(&mut img, x, y, [178, 232, 138, 255]);
+            }
+            img
+        }
+        "honey_block_top" | "honey_block_bottom" | "honey_block_side" | "honey_block" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            match name {
+                "honey_block_side" => {
+                    noisy(&mut img, [224, 150, 34], 71);
+                    for x in [2u32, 6, 9, 13] {
+                        let len = 5 + (x % 3) * 2;
+                        set16_rect(&mut img, x, 0, x + 2, len, [244, 182, 62, 255]);
+                        set16(&mut img, x, len, [190, 112, 20, 255]);
+                    }
+                    for i in 0..16 {
+                        put(&mut img, i, 0, [150, 88, 16, 255]);
+                    }
+                }
+                "honey_block_bottom" => {
+                    noisy(&mut img, [196, 122, 24], 73);
+                    set16_rect(&mut img, 3, 3, 13, 13, [176, 104, 18, 255]);
+                    set16_rect(&mut img, 5, 5, 11, 11, [214, 142, 34, 255]);
+                }
+                _ => {
+                    noisy(&mut img, [236, 166, 42], 79);
+                    set16_rect(&mut img, 2, 2, 14, 14, [248, 194, 72, 255]);
+                    set16_rect(&mut img, 4, 4, 12, 12, [224, 150, 34, 255]);
+                    set16_rect(&mut img, 6, 6, 10, 10, [250, 204, 90, 255]);
+                }
+            }
+            img
+        }
         _ => missing_texture(),
     }
 }
