@@ -47,6 +47,29 @@ For repeated frames, construct a `Renderer` once and call
 `renderer.render(&cluster, camera, width, height)`; models, textures and
 blockstates are baked lazily on construction.
 
+### Flying machine example
+
+`examples/flying_machine.rs` builds a working two-way flying machine (sticky
+pistons, slime blocks and observers), ticks it across a platform, verifies the
+flight and renders a screenshot:
+
+```sh
+cargo run -p oxglt-render --example flying_machine -- \
+    --resource-pack /path/to/client.jar --output screenshots/flying_machine.png
+```
+
+Use `--tick N` to capture another point of the flight, or omit
+`--resource-pack` to render with the built-in fallback textures. Pass an
+Iris/OptiFine shaderpack `.zip` with `--shader-pack <PATH>` to render with its
+CPU shader profile:
+
+```sh
+cargo run -p oxglt-render --example flying_machine -- \
+    --resource-pack /path/to/client.jar \
+    --shader-pack /path/to/ComplementaryUnbound_r5.10.1.zip \
+    --output screenshots/flying_machine_complementary.png
+```
+
 ## Resource packs
 
 * In-memory file maps (`ResourcePack::new`, `insert`, `from_files`).
