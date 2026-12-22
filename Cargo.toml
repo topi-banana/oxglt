@@ -6,6 +6,7 @@ members = [
     "oxglt-blocks",
     "oxglt-cli",
     "oxglt-cluster-gui-demo",
+    "oxglt-render",
 ]
 
 [workspace.package]

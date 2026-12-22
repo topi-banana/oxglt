@@ -300,6 +300,14 @@ impl<'block, const N: usize> Cluster<'block, N> {
         self.chunks.len()
     }
 
+    /// Iterates over all loaded chunks together with their positions. Used by
+    /// read-only clients such as the software renderer.
+    pub fn chunks(&self) -> impl Iterator<Item = (ChunkPos, &Chunk<N>)> {
+        self.chunks
+            .iter()
+            .map(|(pos, loaded)| (*pos, &loaded.chunk))
+    }
+
     pub fn get_block_state(&self, pos: BlockPos) -> Option<BlockState> {
         self.chunks
             .get(&pos.chunk_pos())?

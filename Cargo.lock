@@ -2341,6 +2341,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxglt-render"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "miniz_oxide 0.8.9",
+ "oxglt-blocks",
+ "oxglt-core",
+ "oxglt-util",
+ "serde_json",
+]
+
+[[package]]
 name = "oxglt-util"
 version = "0.1.0"
 

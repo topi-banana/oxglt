@@ -1,0 +1,13 @@
+[package]
+name = "oxglt-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oxglt-blocks.workspace = true
+oxglt-core.workspace = true
+oxglt-util.workspace = true
+
+libm = "0.2"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
