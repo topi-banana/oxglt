@@ -7,6 +7,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use core::cell::RefCell;
 
 use oxglt_blocks::piston::{is_moving_piston, moving::entity_at};
 use oxglt_blocks::redstone::{
@@ -26,7 +27,7 @@ use crate::{
         Camera, ModelRotation, Vec3, ceil, direction_vec, floor, nearest_direction, powf, sqrt, tan,
     },
     model::{
-        LocalFace, PackBlockstates, StateModel, WIRE_COMPONENT_MODELS, bake_model,
+        LocalFace, PackBlockstates, StateModel, WIRE_COMPONENT_MODELS, bake_model, is_known_state,
         renderable_states, resolve_model,
     },
     pack::{ResourcePack, TextureImage},
@@ -52,6 +53,37 @@ pub struct BakedModel {
     pub faces: Vec<BakedFace>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PreparedRange {
+    start: u32,
+    len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedStateModel {
+    faces: PreparedRange,
+    emissive: bool,
+    translucent: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedFace {
+    /// Rotated corners in local block space.
+    corners: [Vec3; 4],
+    uvs: [[f32; 2]; 4],
+    /// Rotated, normalized face normal.
+    normal: Vec3,
+    normal_dir: Direction,
+    texture: u32,
+    cull_dir: Option<Direction>,
+    boundary: bool,
+    /// `shade_for_normal(normal)` when `shade` is set, otherwise `1.0`.
+    shade_base: f32,
+    /// `normal.dot(SUN_DIRECTION.normalized()).max(0.0)`.
+    ndl_sun: f32,
+    tinted: bool,
+}
+
 /// Prepared models and textures. Built once per [`Renderer`].
 pub struct Scene {
     pub models: BTreeMap<String, BakedModel>,
@@ -61,6 +93,12 @@ pub struct Scene {
     pub warnings: Vec<String>,
     blockstates: PackBlockstates,
     pack_wire: bool,
+    prepared_faces: Vec<PreparedFace>,
+    prepared_models: Vec<PreparedStateModel>,
+    state_lookup: Vec<u16>,
+    wire_shape_faces: Vec<PreparedRange>,
+    wire_power_faces: Vec<PreparedRange>,
+    texture_keys: Vec<String>,
 }
 
 impl Scene {
@@ -174,6 +212,82 @@ impl Scene {
             }
         }
 
+        let texture_keys: Vec<String> = textures.keys().cloned().collect();
+        let mut texture_index = BTreeMap::new();
+        for (i, key) in texture_keys.iter().enumerate() {
+            texture_index.insert(key.clone(), i as u32);
+        }
+
+        let sun_dir = SUN_DIRECTION.normalized();
+        let mut prepared_faces = Vec::new();
+        let mut prepared_models = Vec::new();
+        let mut state_lookup = vec![u16::MAX; u16::MAX as usize + 1];
+        let mut model_cache: BTreeMap<(String, u32, u32, bool, bool), u16> = BTreeMap::new();
+        for raw in 1..=u16::MAX {
+            let state = BlockState::new(raw);
+            if !is_known_state(state) || is_wire(state) {
+                continue;
+            }
+            let Some(resolved) = blockstates.resolve_state(state) else {
+                continue;
+            };
+            let emissive = is_emissive(state);
+            let translucent = crate::blocks::is_translucent_full_cube(state);
+            let key = (
+                resolved.model.clone(),
+                resolved.rotation.x.to_bits(),
+                resolved.rotation.y.to_bits(),
+                emissive,
+                translucent,
+            );
+            let model_idx = if let Some(&idx) = model_cache.get(&key) {
+                idx
+            } else {
+                let faces = models
+                    .get(&resolved.model)
+                    .map(|m| m.faces.as_slice())
+                    .unwrap_or(&[]);
+                let range = prepare_faces(
+                    faces,
+                    resolved.rotation,
+                    &texture_index,
+                    sun_dir,
+                    &mut prepared_faces,
+                );
+                debug_assert!(prepared_models.len() < u16::MAX as usize);
+                let idx = prepared_models.len() as u16;
+                prepared_models.push(PreparedStateModel {
+                    faces: range,
+                    emissive,
+                    translucent,
+                });
+                model_cache.insert(key, idx);
+                idx
+            };
+            state_lookup[raw as usize] = model_idx;
+        }
+
+        let mut wire_shape_faces = Vec::with_capacity(wire_models.len());
+        for model in &wire_models {
+            wire_shape_faces.push(prepare_faces(
+                &model.faces,
+                ModelRotation::NONE,
+                &texture_index,
+                sun_dir,
+                &mut prepared_faces,
+            ));
+        }
+        let mut wire_power_faces = Vec::with_capacity(wire_power_models.len());
+        for model in &wire_power_models {
+            wire_power_faces.push(prepare_faces(
+                &model.faces,
+                ModelRotation::NONE,
+                &texture_index,
+                sun_dir,
+                &mut prepared_faces,
+            ));
+        }
+
         Self {
             models,
             wire_models,
@@ -182,10 +296,29 @@ impl Scene {
             warnings,
             blockstates,
             pack_wire,
+            prepared_faces,
+            prepared_models,
+            state_lookup,
+            wire_shape_faces,
+            wire_power_faces,
+            texture_keys,
         }
     }
 
     pub fn texture(&self, key: &str) -> Option<&TextureImage> {
+        self.textures.get(key)
+    }
+
+    fn prepared_state(&self, state: BlockState) -> Option<PreparedStateModel> {
+        let idx = *self.state_lookup.get(state.raw() as usize)?;
+        if idx == u16::MAX {
+            return None;
+        }
+        self.prepared_models.get(idx as usize).copied()
+    }
+
+    fn texture_at(&self, slot: u32) -> Option<&TextureImage> {
+        let key = self.texture_keys.get(slot as usize)?;
         self.textures.get(key)
     }
 
@@ -226,6 +359,53 @@ fn rotate_face_rotation(face: &BakedFace, rotation: ModelRotation) -> BakedFace 
         .cullface
         .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
     out
+}
+
+fn prepare_faces(
+    faces: &[BakedFace],
+    rotation: ModelRotation,
+    texture_index: &BTreeMap<String, u32>,
+    sun_dir: Vec3,
+    out: &mut Vec<PreparedFace>,
+) -> PreparedRange {
+    let start = out.len() as u32;
+    for face in faces {
+        let corners = [
+            rotation.apply_point(face.corners[0]),
+            rotation.apply_point(face.corners[1]),
+            rotation.apply_point(face.corners[2]),
+            rotation.apply_point(face.corners[3]),
+        ];
+        let normal = rotation.apply_dir(face.normal).normalized();
+        let normal_dir = nearest_direction(normal);
+        let cull_dir = face
+            .cullface
+            .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
+        let boundary = corners_on_boundary(&corners, normal_dir);
+        let shade_base = if face.shade {
+            shade_for_normal(normal)
+        } else {
+            1.0
+        };
+        let ndl_sun = normal.dot(sun_dir).max(0.0);
+        let texture = texture_index.get(&face.texture).copied().unwrap_or(0);
+        out.push(PreparedFace {
+            corners,
+            uvs: face.uvs,
+            normal,
+            normal_dir,
+            texture,
+            cull_dir,
+            boundary,
+            shade_base,
+            ndl_sun,
+            tinted: face.tint_index.is_some(),
+        });
+    }
+    PreparedRange {
+        start,
+        len: out.len() as u32 - start,
+    }
 }
 
 pub fn wire_shape_code(wire: WireState) -> usize {
@@ -367,11 +547,42 @@ impl Default for RenderOptions<'_> {
     }
 }
 
-/// Prepared renderer. Reuses baked models, decoded textures and probe data
+#[derive(Default)]
+struct RenderScratch {
+    color: Vec<f32>,
+    depth: Vec<f32>,
+    bloom_ring: Vec<f32>,
+    bloom_row: Vec<f32>,
+    quantized: Vec<u8>,
+    sky_x: Vec<f32>,
+    opaque: Vec<DrawFace>,
+    translucent: Vec<DrawFace>,
+}
+
+impl RenderScratch {
+    fn prepare_target(&mut self, width: usize, height: usize) {
+        let n = width * height;
+        let color_len = n * 3;
+        if self.color.len() < color_len {
+            self.color.resize(color_len, 0.0);
+        } else if self.color.len() > color_len {
+            self.color.truncate(color_len);
+        }
+        if self.depth.len() < n {
+            self.depth.resize(n, f32::INFINITY);
+        } else if self.depth.len() > n {
+            self.depth.truncate(n);
+        }
+        self.depth.fill(f32::INFINITY);
+    }
+}
+
+/// Prepared renderer. Reuses baked models, decoded textures, scratch buffers
 /// across multiple frames; rendering itself uses only the calling thread.
 pub struct Renderer {
     pub scene: Scene,
     pub shader: ShaderPack,
+    scratch: RefCell<RenderScratch>,
 }
 
 impl Renderer {
@@ -379,6 +590,7 @@ impl Renderer {
         Self {
             scene: Scene::build(resource_pack),
             shader: shader.cloned().unwrap_or_else(ShaderPack::vanilla),
+            scratch: RefCell::new(RenderScratch::default()),
         }
     }
 
@@ -389,7 +601,16 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> RenderedImage {
-        render_scene(cluster, &self.scene, &self.shader, camera, width, height)
+        let mut scratch = self.scratch.borrow_mut();
+        render_scene(
+            cluster,
+            &self.scene,
+            &self.shader,
+            camera,
+            width,
+            height,
+            &mut scratch,
+        )
     }
 
     /// Renders with a temporary shader override (useful for comparing packs
@@ -402,7 +623,16 @@ impl Renderer {
         height: u32,
         shader: &ShaderPack,
     ) -> RenderedImage {
-        render_scene(cluster, &self.scene, shader, camera, width, height)
+        let mut scratch = self.scratch.borrow_mut();
+        render_scene(
+            cluster,
+            &self.scene,
+            shader,
+            camera,
+            width,
+            height,
+            &mut scratch,
+        )
     }
 }
 
@@ -463,18 +693,28 @@ pub fn render_degrees<const N: usize>(
 
 // -- Geometry collection -----------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct DrawFace {
-    corners: [Vec3; 4],
-    uvs: [[f32; 2]; 4],
-    texture: String,
+    face: u32,
+    origin: Vec3,
     color: [f32; 3],
-    translucent: bool,
+    depth: f32,
 }
 
 const MAX_CLIP_VERTS: usize = 12;
 const NEAR_PLANE: f32 = 0.05;
 const SUN_DIRECTION: Vec3 = Vec3::new(0.35, 0.78, -0.52);
+/// Largest `x` for which `libm::powf(x, 64.0)` underflows to `0.0` (f32).
+const SUN_GLOW_CUTOFF: f32 = f32::from_bits(0x3e49_b9bd);
+const BYTE_TO_F32: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
 
 #[derive(Clone, Copy)]
 struct ClipVertex {
@@ -483,6 +723,7 @@ struct ClipVertex {
     color: [f32; 3],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_scene<const N: usize>(
     cluster: &Cluster<'_, N>,
     scene: &Scene,
@@ -490,9 +731,11 @@ fn render_scene<const N: usize>(
     camera: Camera,
     width: u32,
     height: u32,
+    scratch: &mut RenderScratch,
 ) -> RenderedImage {
     let width = width.max(1) as usize;
     let height = height.max(1) as usize;
+    let n = width * height;
     let settings = &shader.settings;
     let fov_y = camera.fov_y.clamp(0.01, core::f32::consts::PI - 0.01);
     let focal = (height as f32 * 0.5) / tan(fov_y * 0.5);
@@ -503,8 +746,19 @@ fn render_scene<const N: usize>(
     let kx = tan_half * aspect;
     let ky = tan_half;
 
-    let mut opaque: Vec<DrawFace> = Vec::new();
-    let mut translucent: Vec<DrawFace> = Vec::new();
+    scratch.prepare_target(width, height);
+    let RenderScratch {
+        color,
+        depth,
+        bloom_ring,
+        bloom_row,
+        quantized,
+        sky_x,
+        opaque,
+        translucent,
+    } = scratch;
+    opaque.clear();
+    translucent.clear();
 
     for (chunk_pos, chunk) in cluster.chunks() {
         let min_x = chunk_pos.min_block_x();
@@ -525,44 +779,44 @@ fn render_scene<const N: usize>(
                         if is_wire(state) {
                             let wire = WireState::decode(state);
                             let code = wire_shape_code(wire);
-                            if let Some(model) = scene.wire_models.get(code) {
-                                for face in &model.faces {
-                                    queue_face(
-                                        &mut opaque,
-                                        &mut translucent,
-                                        cluster,
-                                        scene,
-                                        shader,
-                                        camera,
-                                        face,
-                                        state,
-                                        base,
-                                        Vec3::ZERO,
-                                        ModelRotation::NONE,
-                                        pos,
-                                    );
-                                }
+                            let power = wire_power(state);
+                            let emissive = is_emissive(state);
+                            let tint = wire_power_color(power);
+                            if let Some(&range) = scene.wire_shape_faces.get(code) {
+                                queue_range(
+                                    opaque,
+                                    translucent,
+                                    cluster,
+                                    scene,
+                                    shader,
+                                    camera,
+                                    range,
+                                    base,
+                                    Vec3::ZERO,
+                                    emissive,
+                                    false,
+                                    Some(tint),
+                                    pos,
+                                );
                             }
                             if scene.pack_wire
-                                && let Some(model) =
-                                    scene.wire_power_models.get(wire_power(state) as usize)
+                                && let Some(&range) = scene.wire_power_faces.get(power as usize)
                             {
-                                for face in &model.faces {
-                                    queue_face(
-                                        &mut opaque,
-                                        &mut translucent,
-                                        cluster,
-                                        scene,
-                                        shader,
-                                        camera,
-                                        face,
-                                        state,
-                                        base,
-                                        Vec3::ZERO,
-                                        ModelRotation::NONE,
-                                        pos,
-                                    );
-                                }
+                                queue_range(
+                                    opaque,
+                                    translucent,
+                                    cluster,
+                                    scene,
+                                    shader,
+                                    camera,
+                                    range,
+                                    base,
+                                    Vec3::ZERO,
+                                    emissive,
+                                    false,
+                                    Some(tint),
+                                    pos,
+                                );
                             }
                             continue;
                         }
@@ -573,76 +827,104 @@ fn render_scene<const N: usize>(
                         {
                             let progress = (entity.progress + entity.progress_o) * 0.5;
                             let offset = direction_vec(entity.push_direction()) * (progress - 1.0);
-                            if let Some(StateModel { model, rotation }) =
-                                scene.state_model(entity.moved_state)
-                            {
-                                for face in scene.model_faces(&model) {
-                                    queue_face(
-                                        &mut opaque,
-                                        &mut translucent,
-                                        cluster,
-                                        scene,
-                                        shader,
-                                        camera,
-                                        face,
-                                        entity.moved_state,
-                                        base,
-                                        offset,
-                                        rotation,
-                                        pos,
-                                    );
-                                }
+                            if let Some(model) = scene.prepared_state(entity.moved_state) {
+                                queue_range(
+                                    opaque,
+                                    translucent,
+                                    cluster,
+                                    scene,
+                                    shader,
+                                    camera,
+                                    model.faces,
+                                    base,
+                                    offset,
+                                    model.emissive,
+                                    model.translucent,
+                                    None,
+                                    pos,
+                                );
                             }
                             continue;
                         }
 
-                        let Some(StateModel { model, rotation }) = scene.state_model(state) else {
+                        let Some(model) = scene.prepared_state(state) else {
                             continue;
                         };
-                        for face in scene.model_faces(&model) {
-                            queue_face(
-                                &mut opaque,
-                                &mut translucent,
-                                cluster,
-                                scene,
-                                shader,
-                                camera,
-                                face,
-                                state,
-                                base,
-                                Vec3::ZERO,
-                                rotation,
-                                pos,
-                            );
-                        }
+                        queue_range(
+                            opaque,
+                            translucent,
+                            cluster,
+                            scene,
+                            shader,
+                            camera,
+                            model.faces,
+                            base,
+                            Vec3::ZERO,
+                            model.emissive,
+                            model.translucent,
+                            None,
+                            pos,
+                        );
                     }
                 }
             }
         }
     }
 
-    let mut target = RenderTarget::new(width, height);
+    let (r, rest) = color.as_mut_slice().split_at_mut(n);
+    let (g, b) = rest.split_at_mut(n);
+    let mut target = RenderTarget {
+        width,
+        height,
+        r,
+        g,
+        b,
+        depth: depth.as_mut_slice(),
+    };
+
     // Sky/background.
     let right = camera.right();
     let up = camera.up();
     let forward = camera.forward();
+    let sun_dir = SUN_DIRECTION.normalized();
+    let moon_dir = -sun_dir;
+    let sun_skip_threshold = sun_skip_threshold(settings);
+    if sky_x.len() < width {
+        sky_x.resize(width, 0.0);
+    } else if sky_x.len() > width {
+        sky_x.truncate(width);
+    }
+    for (x, slot) in sky_x.iter_mut().enumerate() {
+        *slot = (x as f32 + 0.5 - cx) / focal;
+    }
     for y in 0..height {
-        for x in 0..width {
-            let sx = (x as f32 + 0.5 - cx) / focal;
-            let sy = (cy - (y as f32 + 0.5)) / focal;
-            let dir = (forward + right * sx + up * sy).normalized();
-            let color = sky_color(dir, camera.pos, settings);
-            target.set(x, y, color, f32::INFINITY);
+        let sy = (cy - (y as f32 + 0.5)) / focal;
+        let up_sy = up * sy;
+        let row_base = y * width;
+        for (x, &sx) in sky_x.iter().enumerate() {
+            let dir = (forward + right * sx + up_sy).normalized();
+            let color = sky_color(
+                dir,
+                camera.pos,
+                settings,
+                sun_dir,
+                moon_dir,
+                sun_skip_threshold,
+            );
+            let idx = row_base + x;
+            target.r[idx] = color[0];
+            target.g[idx] = color[1];
+            target.b[idx] = color[2];
         }
     }
 
     // Opaque/cutout pass.
     opaque.sort_by(|a, b| {
-        let da = face_depth(a, camera);
-        let db = face_depth(b, camera);
-        da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
+        a.depth
+            .partial_cmp(&b.depth)
+            .unwrap_or(core::cmp::Ordering::Equal)
     });
-    for face in &opaque {
+    for face in opaque.iter() {
         draw_face(
             &mut target,
             scene,
@@ -660,11 +942,11 @@ fn render_scene<const N: usize>(
 
     // Translucent pass, back-to-front.
     translucent.sort_by(|a, b| {
-        let da = face_depth(a, camera);
-        let db = face_depth(b, camera);
-        db.partial_cmp(&da).unwrap_or(core::cmp::Ordering::Equal)
+        b.depth
+            .partial_cmp(&a.depth)
+            .unwrap_or(core::cmp::Ordering::Equal)
     });
-    for face in &translucent {
+    for face in translucent.iter() {
         draw_face(
             &mut target,
             scene,
@@ -680,92 +962,119 @@ fn render_scene<const N: usize>(
         );
     }
 
-    post_process(&mut target, shader);
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for pixel in &target.color {
-        for &value in &pixel[..3] {
-            rgba.push((value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-        }
-        rgba.push(255);
+    post_process(&mut target, shader, bloom_ring, bloom_row, sky_x);
+    let color_len = n * 3;
+    if quantized.len() < color_len {
+        quantized.resize(color_len, 0);
+    } else if quantized.len() > color_len {
+        quantized.truncate(color_len);
     }
+    let (qr, rest) = quantized.split_at_mut(n);
+    let (qg, qb) = rest.split_at_mut(n);
+    if settings.vignette > 0.0 {
+        let factors: &[f32] = target.depth;
+        quantize_plane_vignette(target.r, factors, qr);
+        quantize_plane_vignette(target.g, factors, qg);
+        quantize_plane_vignette(target.b, factors, qb);
+    } else {
+        quantize_plane(target.r, qr);
+        quantize_plane(target.g, qg);
+        quantize_plane(target.b, qb);
+    }
+    let mut rgba = vec![0u8; n * 4];
+    pack_rgba_from_planes(qr, qg, qb, &mut rgba);
     RenderedImage::new(width as u32, height as u32, rgba)
 }
 
-fn face_depth(face: &DrawFace, camera: Camera) -> f32 {
-    let mut center = Vec3::ZERO;
-    for corner in face.corners {
-        center += corner;
-    }
-    (center * 0.25 - camera.pos).length_squared()
-}
-
 #[allow(clippy::too_many_arguments)]
-fn queue_face<const N: usize>(
+fn queue_range<const N: usize>(
     opaque: &mut Vec<DrawFace>,
     translucent: &mut Vec<DrawFace>,
     cluster: &Cluster<'_, N>,
     scene: &Scene,
     shader: &ShaderPack,
     camera: Camera,
-    face: &BakedFace,
-    state: BlockState,
+    range: PreparedRange,
     base: Vec3,
     world_offset: Vec3,
-    rotation: ModelRotation,
+    emissive: bool,
+    translucent_state: bool,
+    wire_tint: Option<[f32; 3]>,
     pos: BlockPos,
 ) {
-    let rot_normal = rotation.apply_dir(face.normal).normalized();
-    let world_normal = nearest_direction(rot_normal);
-    let neighbor_pos = pos.relative(world_normal);
+    for offset in 0..range.len {
+        queue_prepared_face(
+            opaque,
+            translucent,
+            cluster,
+            scene,
+            shader,
+            camera,
+            range.start + offset,
+            base,
+            world_offset,
+            emissive,
+            translucent_state,
+            wire_tint,
+            pos,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_prepared_face<const N: usize>(
+    opaque: &mut Vec<DrawFace>,
+    translucent: &mut Vec<DrawFace>,
+    cluster: &Cluster<'_, N>,
+    scene: &Scene,
+    shader: &ShaderPack,
+    camera: Camera,
+    face_index: u32,
+    base: Vec3,
+    world_offset: Vec3,
+    emissive: bool,
+    translucent_state: bool,
+    wire_tint: Option<[f32; 3]>,
+    pos: BlockPos,
+) {
+    let prepared = &scene.prepared_faces[face_index as usize];
+    let neighbor_pos = pos.relative(prepared.normal_dir);
     let neighbor_state = cluster
         .get_block_state(neighbor_pos)
         .unwrap_or(BlockState::AIR);
-    let neighbor_opaque = is_opaque_cube(neighbor_state);
-
-    if neighbor_opaque {
-        let cull_dir = face
-            .cullface
-            .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
-        if cull_dir == Some(world_normal) {
+    if is_opaque_cube(neighbor_state) {
+        if prepared.cull_dir == Some(prepared.normal_dir) {
             return;
         }
-        if face_on_boundary(face, rotation, world_normal) {
+        if prepared.boundary {
             return;
         }
     }
 
-    let mut corners = [Vec3::ZERO; 4];
+    let origin = base + world_offset;
     let mut center = Vec3::ZERO;
-    for (i, corner) in face.corners.iter().enumerate() {
-        let p = base + world_offset + rotation.apply_point(*corner);
-        corners[i] = p;
-        center += p;
+    for corner in &prepared.corners {
+        center += origin + *corner;
     }
     center = center * 0.25;
 
-    if rot_normal.dot(camera.pos - center) <= 0.0 {
+    if prepared.normal.dot(camera.pos - center) <= 0.0 {
         return;
     }
 
-    let tint = if face.tint_index.is_some() && is_wire(state) {
-        wire_power_color(wire_power(state))
-    } else {
-        [1.0, 1.0, 1.0]
+    let tint = match wire_tint {
+        Some(tint) if prepared.tinted => tint,
+        _ => [1.0, 1.0, 1.0],
     };
-    let mut brightness = if face.shade {
-        shade_for_normal(rot_normal)
-    } else {
-        1.0
-    };
+    let mut brightness = prepared.shade_base;
     let settings = &shader.settings;
     brightness *= settings.ambient;
     if settings.shadows {
-        let sun = SUN_DIRECTION.normalized();
-        let ndl = rot_normal.dot(sun).max(0.0);
+        let ndl = prepared.ndl_sun;
         let lit = 0.72 + 0.28 * ndl;
         brightness *= 1.0 - settings.shadow_strength * 0.35 + settings.shadow_strength * 0.35 * lit;
     }
-    if is_emissive(state) {
+    if emissive {
         brightness *= 1.0 + settings.emissive_boost.max(0.0);
     }
     let color = [
@@ -773,24 +1082,21 @@ fn queue_face<const N: usize>(
         tint[1] * brightness,
         tint[2] * brightness,
     ];
-
+    let depth = (center - camera.pos).length_squared();
     let draw = DrawFace {
-        corners,
-        uvs: face.uvs,
-        texture: face.texture.clone(),
+        face: face_index,
+        origin,
         color,
-        translucent: crate::blocks::is_translucent_full_cube(state),
+        depth,
     };
-    let _ = scene;
-    if draw.translucent {
+    if translucent_state {
         translucent.push(draw);
     } else {
         opaque.push(draw);
     }
 }
 
-fn face_on_boundary(face: &BakedFace, rotation: ModelRotation, normal: Direction) -> bool {
-    let rotated: [Vec3; 4] = core::array::from_fn(|i| rotation.apply_point(face.corners[i]));
+fn corners_on_boundary(rotated: &[Vec3; 4], normal: Direction) -> bool {
     let eps = 1e-3;
     match normal {
         Direction::Up => rotated.iter().all(|p| (p.y - 1.0).abs() < eps),
@@ -804,25 +1110,46 @@ fn face_on_boundary(face: &BakedFace, rotation: ModelRotation, normal: Direction
 
 // -- Sky ---------------------------------------------------------------------
 
-fn sky_color(dir: Vec3, camera_pos: Vec3, settings: &crate::shader::ShaderSettings) -> [f32; 3] {
+#[inline]
+fn sky_color(
+    dir: Vec3,
+    camera_pos: Vec3,
+    settings: &crate::shader::ShaderSettings,
+    sun_dir: Vec3,
+    moon_dir: Vec3,
+    sun_skip_threshold: Option<f32>,
+) -> [f32; 3] {
     let h = dir.y.clamp(-1.0, 1.0);
     let mut color = if h >= 0.0 {
-        let t = powf(h, 0.5);
+        // `libm::powf(x, 0.5)` returns `sqrtf(x)` for `x >= 0`.
+        let t = sqrt(h);
         lerp3(settings.sky_horizon, settings.sky_zenith, t)
     } else {
-        let t = powf(-h, 0.5);
+        let t = sqrt(-h);
         lerp3(settings.sky_horizon, settings.sky_void, t)
     };
 
-    let sun_dir = SUN_DIRECTION.normalized();
-    let sun_dot = dir.dot(sun_dir).max(0.0);
     if settings.sun_intensity > 0.0 {
-        let disk = if sun_dot > 0.9994 { 1.0 } else { 0.0 };
-        let glow = powf(sun_dot, 64.0) * 0.18;
-        let amount = (disk + glow) * settings.sun_intensity;
-        color = add_scaled(color, settings.sun_color, amount);
+        let sun_dot = dir.dot(sun_dir).max(0.0);
+        if sun_dot > SUN_GLOW_CUTOFF {
+            let disk = if sun_dot > 0.9994 { 1.0 } else { 0.0 };
+            let negligible = disk == 0.0
+                && match sun_skip_threshold {
+                    Some(threshold) if sun_dot <= threshold => true,
+                    _ => sun_glow_negligible(
+                        sun_dot,
+                        color,
+                        settings.sun_color,
+                        settings.sun_intensity,
+                    ),
+                };
+            if !negligible {
+                let glow = powf(sun_dot, 64.0) * 0.18;
+                let amount = (disk + glow) * settings.sun_intensity;
+                color = add_scaled(color, settings.sun_color, amount);
+            }
+        }
     }
-    let moon_dir = -sun_dir;
     let moon_dot = dir.dot(moon_dir).max(0.0);
     if moon_dot > 0.9996 {
         color = add_scaled(color, settings.moon_color, 0.75);
@@ -845,6 +1172,94 @@ fn sky_color(dir: Vec3, camera_pos: Vec3, settings: &crate::shader::ShaderSettin
     color
 }
 
+/// Per-frame conservative threshold below which the sun glow is too small to
+/// change the sky color in f32. Falls back to per-pixel checks when settings
+/// contain non-positive or non-finite colors.
+fn sun_skip_threshold(settings: &crate::shader::ShaderSettings) -> Option<f32> {
+    let mut min_color = f32::INFINITY;
+    for c in [settings.sky_horizon, settings.sky_zenith, settings.sky_void] {
+        for v in c {
+            if !v.is_finite() {
+                return None;
+            }
+            min_color = min_color.min(v);
+        }
+    }
+    if !min_color.is_finite() || min_color <= 0.0 {
+        return None;
+    }
+    let lower = min_color * 0.98 - 1e-4;
+    let bits = lower.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    if lower <= 0.0 || exp == 0 || exp == 0xff {
+        return None;
+    }
+    let half_ulp = f64::from_bits(((exp as u64) + 872) << 52);
+    let mut max_sun = 0.0f64;
+    for v in settings.sun_color {
+        if !v.is_finite() {
+            return None;
+        }
+        max_sun = max_sun.max((v as f64).abs());
+    }
+    let intensity = settings.sun_intensity as f64;
+    if !intensity.is_finite() || intensity <= 0.0 || max_sun <= 0.0 {
+        return None;
+    }
+    let denom = 0.18 * max_sun * intensity * 1.01;
+    let ratio = half_ulp / denom;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let mut t = ratio;
+    for _ in 0..6 {
+        t = libm::sqrt(t);
+    }
+    let threshold = (t * 0.98).min(0.9994);
+    Some(threshold as f32)
+}
+
+/// Returns `true` when the sun glow contribution is guaranteed to be too small
+/// to change any color component after f32 rounding, so the expensive `powf`
+/// evaluation can be skipped without changing a single pixel.
+#[inline]
+fn sun_glow_negligible(sun_dot: f32, color: [f32; 3], sun_color: [f32; 3], intensity: f32) -> bool {
+    // `powf(sun_dot, 64.0)` without the libm call, computed in f64 as an upper
+    // bound. `sun_dot <= 1.0` here (the disk branch is handled separately).
+    let xd = sun_dot as f64;
+    let x2 = xd * xd;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    let x16 = x8 * x8;
+    let x32 = x16 * x16;
+    let x64 = x32 * x32;
+    // Subnormal f32 results can round up by up to one minimum normal step;
+    // clamping the bound to `f32::MIN_POSITIVE` keeps it an upper bound.
+    let x64_upper = x64.max(f32::MIN_POSITIVE as f64) * (1.0 + 1e-12);
+    let amount_upper = x64_upper * 0.18 * (intensity as f64);
+    let amount_upper = amount_upper * (1.0 + 1e-4) + 1e-44;
+
+    for k in 0..3 {
+        let a = color[k];
+        let bits = a.to_bits();
+        let exp = (bits >> 23) & 0xff;
+        if !a.is_finite() || exp == 0 || exp == 0xff {
+            return false;
+        }
+        let b = sun_color[k];
+        if !b.is_finite() {
+            return false;
+        }
+        let contrib = (b as f64).abs() * amount_upper * (1.0 + 1e-4) + 1e-44;
+        // Half an ulp of a normal f32 in this binade, represented in f64.
+        let half_ulp = f64::from_bits(((exp as u64) + 872) << 52);
+        if contrib.partial_cmp(&half_ulp) != Some(core::cmp::Ordering::Less) {
+            return false;
+        }
+    }
+    true
+}
+
 fn cell_hash(x: i64, z: i64) -> f32 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
@@ -856,28 +1271,13 @@ fn cell_hash(x: i64, z: i64) -> f32 {
 
 // -- Rasterizer --------------------------------------------------------------
 
-struct RenderTarget {
+struct RenderTarget<'a> {
     width: usize,
     height: usize,
-    color: Vec<[f32; 3]>,
-    depth: Vec<f32>,
-}
-
-impl RenderTarget {
-    fn new(width: usize, height: usize) -> Self {
-        Self {
-            width,
-            height,
-            color: vec![[0.0, 0.0, 0.0]; width * height],
-            depth: vec![f32::INFINITY; width * height],
-        }
-    }
-
-    fn set(&mut self, x: usize, y: usize, color: [f32; 3], depth: f32) {
-        let i = y * self.width + x;
-        self.color[i] = color;
-        self.depth[i] = depth;
-    }
+    r: &'a mut [f32],
+    g: &'a mut [f32],
+    b: &'a mut [f32],
+    depth: &'a mut [f32],
 }
 
 fn clip_polygon<F: Fn(Vec3) -> f32>(
@@ -937,7 +1337,7 @@ struct ScreenVertex {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_face(
-    target: &mut RenderTarget,
+    target: &mut RenderTarget<'_>,
     scene: &Scene,
     shader: &ShaderPack,
     camera: Camera,
@@ -949,7 +1349,8 @@ fn draw_face(
     face: &DrawFace,
     blend: bool,
 ) {
-    let Some(texture) = scene.texture(&face.texture) else {
+    let prepared = &scene.prepared_faces[face.face as usize];
+    let Some(texture) = scene.texture_at(prepared.texture) else {
         return;
     };
     let mut poly = [ClipVertex {
@@ -959,8 +1360,8 @@ fn draw_face(
     }; MAX_CLIP_VERTS];
     for i in 0..4 {
         poly[i] = ClipVertex {
-            view: camera.to_view(face.corners[i]),
-            uv: face.uvs[i],
+            view: camera.to_view(face.origin + prepared.corners[i]),
+            uv: prepared.uvs[i],
             color: face.color,
         };
     }
@@ -999,7 +1400,6 @@ fn draw_face(
             target,
             texture,
             shader,
-            camera,
             [screen[0], screen[i], screen[i + 1]],
             blend,
         );
@@ -1010,12 +1410,10 @@ fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn raster_triangle(
-    target: &mut RenderTarget,
+    target: &mut RenderTarget<'_>,
     texture: &TextureImage,
     shader: &ShaderPack,
-    camera: Camera,
     tri: [ScreenVertex; 3],
     blend: bool,
 ) {
@@ -1033,13 +1431,28 @@ fn raster_triangle(
         return;
     }
     let settings = &shader.settings;
+    let fog_enabled = settings.fog && settings.fog_end > settings.fog_start;
+    let fog_start = settings.fog_start;
+    let fog_range = settings.fog_end - settings.fog_start;
+    let fog_color = settings.fog_color;
+    let width = target.width;
+    let dst_r = &mut *target.r;
+    let dst_g = &mut *target.g;
+    let dst_b = &mut *target.b;
+    let depth = &mut *target.depth;
+
+    let w0_dx = tri[2].y - tri[1].y;
+    let w0_dy = tri[2].x - tri[1].x;
+    let w1_dx = tri[0].y - tri[2].y;
+    let w1_dy = tri[0].x - tri[2].x;
 
     for py in min_y..=max_y {
         let fy = py as f32 + 0.5;
+        let row_offset = py as usize * width;
         for px in min_x..=max_x {
             let fx = px as f32 + 0.5;
-            let w0 = edge(tri[1].x, tri[1].y, tri[2].x, tri[2].y, fx, fy) / area;
-            let w1 = edge(tri[2].x, tri[2].y, tri[0].x, tri[0].y, fx, fy) / area;
+            let w0 = ((fx - tri[1].x) * w0_dx - (fy - tri[1].y) * w0_dy) / area;
+            let w1 = ((fx - tri[2].x) * w1_dx - (fy - tri[2].y) * w1_dy) / area;
             let w2 = 1.0 - w0 - w1;
             if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                 continue;
@@ -1049,8 +1462,8 @@ fn raster_triangle(
                 continue;
             }
             let z = 1.0 / inv_z;
-            let idx = py as usize * target.width + px as usize;
-            if z >= target.depth[idx] {
+            let idx = row_offset + px as usize;
+            if z >= depth[idx] {
                 continue;
             }
             let u = (w0 * tri[0].u * tri[0].inv_z
@@ -1075,7 +1488,7 @@ fn raster_triangle(
                 * z;
 
             let texel = texture.sample(u, v);
-            let alpha = texel[3] as f32 / 255.0;
+            let alpha = BYTE_TO_F32[texel[3] as usize];
             if !blend && alpha < 0.5 {
                 continue;
             }
@@ -1083,138 +1496,376 @@ fn raster_triangle(
                 continue;
             }
             let mut color = [
-                texel[0] as f32 / 255.0 * r,
-                texel[1] as f32 / 255.0 * g,
-                texel[2] as f32 / 255.0 * b,
+                BYTE_TO_F32[texel[0] as usize] * r,
+                BYTE_TO_F32[texel[1] as usize] * g,
+                BYTE_TO_F32[texel[2] as usize] * b,
             ];
             // Distance fog in view space.
-            if settings.fog && settings.fog_end > settings.fog_start {
-                let fog_t = ((z - settings.fog_start) / (settings.fog_end - settings.fog_start))
-                    .clamp(0.0, 1.0);
+            if fog_enabled {
+                let fog_t = ((z - fog_start) / fog_range).clamp(0.0, 1.0);
                 if fog_t > 0.0 {
-                    color = lerp3(color, settings.fog_color, fog_t);
+                    color = lerp3(color, fog_color, fog_t);
                 }
             }
             if blend {
-                let dst = target.color[idx];
+                let dst_r_px = dst_r[idx];
+                let dst_g_px = dst_g[idx];
+                let dst_b_px = dst_b[idx];
                 let a = alpha.clamp(0.0, 1.0);
-                target.color[idx] = [
-                    color[0] * a + dst[0] * (1.0 - a),
-                    color[1] * a + dst[1] * (1.0 - a),
-                    color[2] * a + dst[2] * (1.0 - a),
-                ];
+                dst_r[idx] = color[0] * a + dst_r_px * (1.0 - a);
+                dst_g[idx] = color[1] * a + dst_g_px * (1.0 - a);
+                dst_b[idx] = color[2] * a + dst_b_px * (1.0 - a);
             } else {
-                target.color[idx] = color;
-                target.depth[idx] = z;
+                dst_r[idx] = color[0];
+                dst_g[idx] = color[1];
+                dst_b[idx] = color[2];
+                depth[idx] = z;
             }
-            let _ = camera;
         }
     }
 }
 
 // -- Post processing ---------------------------------------------------------
 
-fn post_process(target: &mut RenderTarget, shader: &ShaderPack) {
+fn post_process(
+    target: &mut RenderTarget<'_>,
+    shader: &ShaderPack,
+    bloom_ring: &mut Vec<f32>,
+    bloom_row: &mut Vec<f32>,
+    column_scratch: &mut Vec<f32>,
+) {
     let s = &shader.settings;
+    let w = target.width;
+    let h = target.height;
+    let r = &mut *target.r;
+    let g = &mut *target.g;
+    let b = &mut *target.b;
+    let depth = &mut *target.depth;
+
     if s.bloom > 0.001 {
-        let w = target.width;
-        let h = target.height;
-        // Bright-pass along with a simple separable 5-tap blur.
-        let mut bright = vec![[0.0f32; 3]; w * h];
-        for (i, color) in target.color.iter().enumerate() {
-            let luma = color[0] * 0.2126 + color[1] * 0.7152 + color[2] * 0.0722;
-            let factor = ((luma - 0.65) / 0.35).clamp(0.0, 1.0);
-            bright[i] = [color[0] * factor, color[1] * factor, color[2] * factor];
-        }
-        let mut temp = vec![[0.0f32; 3]; w * h];
+        ensure_f32_len(bloom_ring, 5 * 3 * w);
+        ensure_f32_len(bloom_row, 3 * w);
+        let (row_r, rest) = bloom_row.as_mut_slice().split_at_mut(w);
+        let (row_g, row_b) = rest.split_at_mut(w);
+        let mut prepared = 0usize;
         for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0.0f32; 3];
-                let mut count = 0.0f32;
-                for d in -2i32..=2 {
-                    let sx = (x as i32 + d).clamp(0, w as i32 - 1) as usize;
-                    let c = bright[y * w + sx];
-                    for k in 0..3 {
-                        sum[k] += c[k];
-                    }
-                    count += 1.0;
-                }
-                temp[y * w + x] = [sum[0] / count, sum[1] / count, sum[2] / count];
+            let last_needed = (y + 2).min(h - 1);
+            while prepared <= last_needed {
+                let src_row = prepared;
+                let start = src_row * w;
+                let sr = &r[start..start + w];
+                let sg = &g[start..start + w];
+                let sb = &b[start..start + w];
+                bloom_bright_row(sr, sg, sb, row_r, row_g, row_b);
+                let slot_base = (src_row % 5) * 3 * w;
+                let (ring_r, rest) = bloom_ring[slot_base..slot_base + 3 * w].split_at_mut(w);
+                let (ring_g, ring_b) = rest.split_at_mut(w);
+                blur_h_row(row_r, ring_r, w);
+                blur_h_row(row_g, ring_g, w);
+                blur_h_row(row_b, ring_b, w);
+                prepared += 1;
             }
-        }
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0.0f32; 3];
-                let mut count = 0.0f32;
-                for d in -2i32..=2 {
-                    let sy = (y as i32 + d).clamp(0, h as i32 - 1) as usize;
-                    let c = temp[sy * w + x];
-                    for k in 0..3 {
-                        sum[k] += c[k];
-                    }
-                    count += 1.0;
-                }
-                let blurred = [sum[0] / count, sum[1] / count, sum[2] / count];
-                let dst = &mut target.color[y * w + x];
-                for k in 0..3 {
-                    dst[k] = (dst[k] + blurred[k] * s.bloom).clamp(0.0, 4.0);
-                }
+            let mut slots = [0usize; 5];
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let sy = (y as i32 + i as i32 - 2).clamp(0, h as i32 - 1) as usize;
+                *slot = sy % 5;
             }
+            let dst_start = y * w;
+            blend_bloom_row(
+                bloom_ring,
+                slots,
+                0,
+                w,
+                &mut r[dst_start..dst_start + w],
+                s.bloom,
+            );
+            blend_bloom_row(
+                bloom_ring,
+                slots,
+                1,
+                w,
+                &mut g[dst_start..dst_start + w],
+                s.bloom,
+            );
+            blend_bloom_row(
+                bloom_ring,
+                slots,
+                2,
+                w,
+                &mut b[dst_start..dst_start + w],
+                s.bloom,
+            );
         }
     }
 
-    let w = target.width;
-    let h = target.height;
+    if s.exposure != 1.0 {
+        scale_colors(r, s.exposure);
+        scale_colors(g, s.exposure);
+        scale_colors(b, s.exposure);
+    }
+    match s.tone_mapping {
+        crate::shader::ToneMapping::None => {}
+        crate::shader::ToneMapping::Reinhard => {
+            apply_reinhard(r);
+            apply_reinhard(g);
+            apply_reinhard(b);
+        }
+        crate::shader::ToneMapping::Filmic => {
+            apply_filmic(r);
+            apply_filmic(g);
+            apply_filmic(b);
+        }
+        crate::shader::ToneMapping::Aces => {
+            apply_aces(r);
+            apply_aces(g);
+            apply_aces(b);
+        }
+    }
+
+    compute_luma(r, g, b, depth);
+    apply_saturation_contrast(r, depth, s.saturation, s.contrast);
+    apply_saturation_contrast(g, depth, s.saturation, s.contrast);
+    apply_saturation_contrast(b, depth, s.saturation, s.contrast);
+
+    if s.gamma != 1.0 {
+        let inv_gamma = 1.0 / s.gamma;
+        apply_gamma(r, inv_gamma);
+        apply_gamma(g, inv_gamma);
+        apply_gamma(b, inv_gamma);
+    }
+
+    if s.vignette > 0.0 {
+        compute_vignette_factors(depth, w, h, s.vignette, column_scratch);
+    }
+}
+
+fn ensure_f32_len(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, 0.0);
+    } else if buf.len() > len {
+        buf.truncate(len);
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn bloom_bright_row(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    out_r: &mut [f32],
+    out_g: &mut [f32],
+    out_b: &mut [f32],
+) {
+    for (((&cr, &cg), &cb), ((dr, dg), db)) in r
+        .iter()
+        .zip(g.iter())
+        .zip(b.iter())
+        .zip(out_r.iter_mut().zip(out_g.iter_mut()).zip(out_b.iter_mut()))
+    {
+        let luma = cr * 0.2126 + cg * 0.7152 + cb * 0.0722;
+        let factor = ((luma - 0.65) / 0.35).clamp(0.0, 1.0);
+        *dr = cr * factor;
+        *dg = cg * factor;
+        *db = cb * factor;
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn blur_h_row(row: &[f32], out: &mut [f32], w: usize) {
+    if w >= 5 {
+        for (x, slot) in out[..2].iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            for d in -2i32..=2 {
+                let sx = (x as i32 + d).clamp(0, w as i32 - 1) as usize;
+                sum += row[sx];
+            }
+            *slot = sum / 5.0;
+        }
+        for (window, dst) in row.windows(5).zip(out[2..w - 2].iter_mut()) {
+            let mut sum = 0.0f32;
+            sum += window[0];
+            sum += window[1];
+            sum += window[2];
+            sum += window[3];
+            sum += window[4];
+            *dst = sum / 5.0;
+        }
+        for (offset, slot) in out[w - 2..w].iter_mut().enumerate() {
+            let x = w - 2 + offset;
+            let mut sum = 0.0f32;
+            for d in -2i32..=2 {
+                let sx = (x as i32 + d).clamp(0, w as i32 - 1) as usize;
+                sum += row[sx];
+            }
+            *slot = sum / 5.0;
+        }
+    } else {
+        for (x, slot) in out[..w].iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            for d in -2i32..=2 {
+                let sx = (x as i32 + d).clamp(0, w as i32 - 1) as usize;
+                sum += row[sx];
+            }
+            *slot = sum / 5.0;
+        }
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn blend_bloom_row(
+    ring: &[f32],
+    slots: [usize; 5],
+    channel: usize,
+    w: usize,
+    dst_row: &mut [f32],
+    bloom: f32,
+) {
+    let stride = 3 * w;
+    let base0 = slots[0] * stride + channel * w;
+    let base1 = slots[1] * stride + channel * w;
+    let base2 = slots[2] * stride + channel * w;
+    let base3 = slots[3] * stride + channel * w;
+    let base4 = slots[4] * stride + channel * w;
+    let row0 = &ring[base0..base0 + w];
+    let row1 = &ring[base1..base1 + w];
+    let row2 = &ring[base2..base2 + w];
+    let row3 = &ring[base3..base3 + w];
+    let row4 = &ring[base4..base4 + w];
+    for (((((&a, &b), &c), &d), &e), out) in row0
+        .iter()
+        .zip(row1.iter())
+        .zip(row2.iter())
+        .zip(row3.iter())
+        .zip(row4.iter())
+        .zip(dst_row.iter_mut())
+    {
+        let mut sum = 0.0f32;
+        sum += a;
+        sum += b;
+        sum += c;
+        sum += d;
+        sum += e;
+        let blurred = sum / 5.0;
+        *out = (*out + blurred * bloom).clamp(0.0, 4.0);
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn scale_colors(colors: &mut [f32], exposure: f32) {
+    for c in colors.iter_mut() {
+        *c *= exposure;
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn apply_reinhard(colors: &mut [f32]) {
+    for v in colors.iter_mut() {
+        *v = *v / (1.0 + *v);
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn apply_filmic(colors: &mut [f32]) {
+    for v in colors.iter_mut() {
+        let x = (*v).max(0.0);
+        let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+        *v = mapped.clamp(0.0, 1.0);
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn apply_aces(colors: &mut [f32]) {
+    for v in colors.iter_mut() {
+        let x = (*v).max(0.0) * 0.6;
+        let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+        *v = mapped.clamp(0.0, 1.0);
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn compute_luma(r: &[f32], g: &[f32], b: &[f32], luma: &mut [f32]) {
+    for (((&cr, &cg), &cb), l) in r.iter().zip(g.iter()).zip(b.iter()).zip(luma.iter_mut()) {
+        *l = cr * 0.2126 + cg * 0.7152 + cb * 0.0722;
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn apply_saturation_contrast(colors: &mut [f32], luma: &[f32], saturation: f32, contrast: f32) {
+    for (v, &l) in colors.iter_mut().zip(luma.iter()) {
+        *v = (l + (*v - l) * saturation - 0.5) * contrast + 0.5;
+    }
+}
+
+fn apply_gamma(colors: &mut [f32], inv_gamma: f32) {
+    for v in colors.iter_mut() {
+        let value = (*v).clamp(0.0, 1.0);
+        *v = powf(value.max(0.0), inv_gamma);
+    }
+}
+
+fn compute_vignette_factors(
+    factors: &mut [f32],
+    w: usize,
+    h: usize,
+    vignette: f32,
+    column_scratch: &mut Vec<f32>,
+) {
     let cx = (w as f32 - 1.0) * 0.5;
     let cy = (h as f32 - 1.0) * 0.5;
     let max_dist = sqrt(cx * cx + cy * cy).max(1.0);
+    ensure_f32_len(column_scratch, w);
+    for (x, slot) in column_scratch.iter_mut().enumerate() {
+        let dx = x as f32 - cx;
+        *slot = dx * dx;
+    }
     for y in 0..h {
+        let dy = y as f32 - cy;
+        let dy2 = dy * dy;
         for x in 0..w {
-            let mut c = target.color[y * w + x];
-            c[0] *= s.exposure;
-            c[1] *= s.exposure;
-            c[2] *= s.exposure;
-            match s.tone_mapping {
-                crate::shader::ToneMapping::None => {}
-                crate::shader::ToneMapping::Reinhard => {
-                    for v in &mut c {
-                        *v = *v / (1.0 + *v);
-                    }
-                }
-                crate::shader::ToneMapping::Filmic => {
-                    for v in &mut c {
-                        let x = v.max(0.0);
-                        let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
-                        *v = mapped.clamp(0.0, 1.0);
-                    }
-                }
-                crate::shader::ToneMapping::Aces => {
-                    for v in &mut c {
-                        let x = v.max(0.0) * 0.6;
-                        let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
-                        *v = mapped.clamp(0.0, 1.0);
-                    }
-                }
-            }
-            let luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
-            for v in &mut c {
-                *v = (luma + (*v - luma) * s.saturation - 0.5) * s.contrast + 0.5;
-                if s.gamma != 1.0 {
-                    let value = v.clamp(0.0, 1.0);
-                    *v = powf(value.max(0.0), 1.0 / s.gamma);
-                }
-            }
-            if s.vignette > 0.0 {
-                let dx = x as f32 - cx;
-                let dy = y as f32 - cy;
-                let dist = sqrt(dx * dx + dy * dy) / max_dist;
-                let factor = 1.0 - s.vignette * dist * dist;
-                for v in &mut c {
-                    *v *= factor.clamp(0.0, 1.0);
-                }
-            }
-            target.color[y * w + x] = c;
+            let dist = sqrt(column_scratch[x] + dy2) / max_dist;
+            let factor = 1.0 - vignette * dist * dist;
+            factors[y * w + x] = factor.clamp(0.0, 1.0);
         }
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn quantize_plane(src: &[f32], dst: &mut [u8]) {
+    for (&s, d) in src.iter().zip(dst.iter_mut()) {
+        let value = s.clamp(0.0, 1.0);
+        *d = (value * 255.0 + 0.5) as u8;
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn quantize_plane_vignette(src: &[f32], factors: &[f32], dst: &mut [u8]) {
+    for ((&s, &factor), d) in src.iter().zip(factors.iter()).zip(dst.iter_mut()) {
+        let value = (s * factor).clamp(0.0, 1.0);
+        *d = (value * 255.0 + 0.5) as u8;
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn pack_rgba_from_planes(r: &[u8], g: &[u8], b: &[u8], out: &mut [u8]) {
+    for (((&cr, &cg), &cb), px) in r
+        .iter()
+        .zip(g.iter())
+        .zip(b.iter())
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *px = [cr, cg, cb, 255];
     }
 }
 

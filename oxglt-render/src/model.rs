@@ -1782,6 +1782,24 @@ pub fn required_model_names() -> Vec<String> {
     names
 }
 
+/// Whether a block state belongs to a block kind this renderer can resolve.
+/// This performs only cheap tag/range checks and allocates nothing.
+pub(crate) fn is_known_state(state: BlockState) -> bool {
+    state != oxglt_util::blockstate::BlockState::AIR
+        && (is_solid_state(state)
+            || is_torch(state)
+            || is_wall_torch(state)
+            || is_repeater(state)
+            || is_comparator(state)
+            || is_observer(state)
+            || is_wire(state)
+            || is_piston_base(state)
+            || is_piston_head(state)
+            || is_moving_piston(state)
+            || state == SLIME
+            || state == HONEY)
+}
+
 /// Model name and block-state rotation for a block state. Returns `None` for
 /// air and redstone dust (which uses the multipart wire renderer).
 pub fn state_model(state: BlockState) -> Option<StateModel> {

@@ -78,7 +78,13 @@ impl TextureImage {
         let v = v - libm::floorf(v);
         let x = ((u * self.width as f32) as i64).clamp(0, self.width as i64 - 1) as u32;
         let y = ((v * self.height as f32) as i64).clamp(0, self.height as i64 - 1) as u32;
-        self.pixel(x, y)
+        let i = ((y as usize) * (self.width as usize) + x as usize) * 4;
+        [
+            self.rgba[i],
+            self.rgba[i + 1],
+            self.rgba[i + 2],
+            self.rgba[i + 3],
+        ]
     }
 
     /// Nearest-neighbor downscale.

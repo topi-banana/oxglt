@@ -161,6 +161,7 @@ impl BlockKind {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn from_key(key: char) -> Option<BlockKind> {
         match key {
             '1' => Some(BlockKind::Stone),
@@ -220,6 +221,7 @@ impl BlockKind {
 
     /// The state placed for this selection. Directional blocks use `facing`;
     /// the repeater uses `delay` and the comparator `mode`.
+    #[allow(dead_code)]
     pub const fn state(self, facing: Direction, delay: u8, mode: ComparatorMode) -> BlockState {
         match self {
             BlockKind::Stone => STONE,

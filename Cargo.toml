@@ -22,3 +22,6 @@ clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29"
 ratatui = "0.30.2"
 
+[patch.crates-io]
+ir-assert = { path = "vendor/ir-assert" }
+
