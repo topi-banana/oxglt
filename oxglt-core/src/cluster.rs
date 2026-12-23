@@ -394,7 +394,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
     }
 
     /// `BlockState#is(Block)`: whether two states share a block implementation.
-    /// Compares the trait-object pointers like [`Cluster::tick_block`]'s
+    /// Compares the trait-object pointers like `Cluster::tick_block`'s
     /// scheduled-tick check; unregistered states only match themselves.
     pub fn same_block(&self, a: BlockState, b: BlockState) -> bool {
         if a == b {
