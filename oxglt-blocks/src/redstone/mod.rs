@@ -9,6 +9,8 @@
 pub mod comparator;
 pub mod diode;
 pub use crate::note_block;
+pub use crate::tnt;
+pub use crate::tnt_block;
 pub mod observer;
 pub mod redstone_block;
 pub mod repeater;
@@ -36,6 +38,17 @@ pub use crate::note_block::{
     NOTE_BLOCK_STATE, NOTE_COUNT, NOTE_VOLUME, NoteBlock, NoteBlockInstrument, get_pitch_from_note,
     is_note_block, note_block_instrument, note_block_note, note_block_powered, note_block_state,
     note_block_with_instrument, note_block_with_note, note_block_with_powered,
+};
+pub use crate::tnt::{
+    DEFAULT_EXPLOSION_POWER as TNT_DEFAULT_EXPLOSION_POWER, DEFAULT_FUSE as TNT_DEFAULT_FUSE,
+    PrimedTnt, TNT, TNT_BASE, TNT_BLOCK, TNT_BLOCK_BASE, TNT_BLOCK_COUNT, TNT_BLOCK_DEFAULT_STATE,
+    TNT_BLOCK_STATE, TNT_BLOCK_UNSTABLE_STATE, TNT_COUNT, TNT_DEFAULT_STATE, TNT_EXPLOSION_POWER,
+    TNT_EXPLOSION_RADIUS, TNT_FUSE, TNT_STATE, TNT_UNSTABLE_STATE, Tnt, TntBlock, TntEntity,
+    entity_at as primed_tnt_entity_at, explode_at, explode_primed, get_primed_tnt, is_tnt,
+    is_tnt_block, is_tnt_unstable, on_caught_fire, on_destroyed_by_explosion,
+    on_destroyed_by_explosion_with_roll, player_will_destroy, prime, prime_tnt, primed_tnt_at,
+    tnt_block_state, tnt_block_unstable, tnt_block_with_unstable, tnt_entity_at, tnt_state,
+    tnt_unstable, tnt_with_unstable, was_exploded, was_exploded_with_roll,
 };
 
 /// `RedstoneSide`, ordinal order `NONE, SIDE, UP` like vanilla.
