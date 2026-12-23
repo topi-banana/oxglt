@@ -4,6 +4,106 @@ use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 use oxglt_util::direction::Direction;
 
+/// Fast reciprocal square root using only portable `f32` arithmetic and bit
+/// casts, so loops that use it can be auto-vectorized. Three Newton-Raphson
+/// iterations recover full `f32` precision for positive normal inputs.
+#[inline]
+pub fn fast_rsqrt(x: f32) -> f32 {
+    let mut y = f32::from_bits(0x5f37_59dfu32.wrapping_sub(x.to_bits() >> 1));
+    let half = x * 0.5;
+    y = y * (1.5 - half * y * y);
+    y = y * (1.5 - half * y * y);
+    y = y * (1.5 - half * y * y);
+    y
+}
+
+/// Two-iteration variant of [`fast_rsqrt`], used where ~1e-5 relative
+/// accuracy is sufficient (e.g. cloud shading).
+#[inline]
+pub fn fast_rsqrt2(x: f32) -> f32 {
+    let mut y = f32::from_bits(0x5f37_59dfu32.wrapping_sub(x.to_bits() >> 1));
+    let half = x * 0.5;
+    y = y * (1.5 - half * y * y);
+    y = y * (1.5 - half * y * y);
+    y
+}
+
+/// Fast `x^(-1/4)` for positive `x` using two Newton iterations on the
+/// portable bit-hack seed. Error is below ~2e-4 relative for normal inputs.
+#[inline]
+pub fn fast_inv_fourth(x: f32) -> f32 {
+    let mut y = f32::from_bits(0x4f5c_0012u32.wrapping_sub(x.to_bits() >> 2));
+    let q = x * 0.25;
+    let y2 = y * y;
+    y *= 1.25 - q * y2 * y2;
+    let y2 = y * y;
+    y *= 1.25 - q * y2 * y2;
+    y
+}
+
+/// Fast non-negative square root built on [`fast_rsqrt`]. `x` must be `>= 0`.
+#[inline]
+pub fn fast_sqrt(x: f32) -> f32 {
+    x * fast_rsqrt(x)
+}
+
+/// Two-iteration variant of [`fast_sqrt`].
+#[inline]
+pub fn fast_sqrt2(x: f32) -> f32 {
+    x * fast_rsqrt2(x)
+}
+
+/// `2^t` for `t <= 0` using a vectorizable range reduction and a degree-4
+/// polynomial on `[-0.5, 0.5]` (max relative error ~5e-6).
+#[inline]
+pub fn fast_exp2_nonpos(t: f32) -> f32 {
+    // Round to nearest integer with the classic magic-number add. For
+    // |t| < 2^22 the low bits of the result encode the integer directly.
+    let magic = t + 12_582_912.0;
+    let n = (magic.to_bits() as i32) - 0x4b40_0000;
+    let f = t - (magic - 12_582_912.0);
+    let poly = 1.0 + f * (0.693_121 + f * (0.240_223_5 + f * (0.055_921_976 + f * 0.009_666_369)));
+    let exp_bits = ((n + 127).clamp(0, 254) as u32) << 23;
+    poly * f32::from_bits(exp_bits)
+}
+
+/// `x^exponent` for `x` in `[0, 1]` and `exponent > 0`, accurate to roughly
+/// `1e-5` while remaining fully auto-vectorizable (used for gamma).
+#[inline]
+pub fn fast_pow_unit(x: f32, exponent: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let bits = x.to_bits();
+    let bits_f = bits as f32;
+    let t = ((bits & 0x007f_ffff) as f32) * (1.0 / 8_388_608.0);
+    // Chebyshev-fit `log2(1 + t) - t` on [0, 1].
+    let corr = 3.193_4e-5
+        + t * (0.441_267_03
+            + t * (-0.705_702_4 + t * (0.408_718_61 + t * (-0.187_720_23 + t * 0.043_428_3))));
+    let log2_x = bits_f * (1.0 / 8_388_608.0) + corr - 127.0;
+    let t = (log2_x * exponent).max(-126.0);
+    let magic = t + 12_582_912.0;
+    let exp_bits = magic
+        .to_bits()
+        .wrapping_add(127u32.wrapping_sub(0x4b40_0000))
+        << 23;
+    let f = t - (magic - 12_582_912.0);
+    // Degree-4 Chebyshev fit of `2^f` on [-0.5, 0.5].
+    let poly = 1.0 + f * (0.693_121 + f * (0.240_223_5 + f * (0.055_921_976 + f * 0.009_666_369)));
+    poly * f32::from_bits(exp_bits)
+}
+
+/// `x^64` by repeated squaring (exactly the mathematical power, avoiding the
+/// scalar `powf` call so it can be auto-vectorized).
+#[inline]
+pub fn pow64(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    let x16 = x8 * x8;
+    let x32 = x16 * x16;
+    x32 * x32
+}
+
 pub fn sqrt(x: f32) -> f32 {
     libm::sqrtf(x)
 }
