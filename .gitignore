@@ -1,1 +1,5 @@
 /target
+node_modules/
+playground/dist/
+*.tsbuildinfo
+*.local

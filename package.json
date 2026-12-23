@@ -1,0 +1,15 @@
+{
+  "name": "oxglt",
+  "private": true,
+  "workspaces": [
+    "oxglt-wasm/pkg",
+    "playground"
+  ],
+  "scripts": {
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "dev": "bun run --cwd playground dev",
+    "build": "bun run --cwd playground build",
+    "preview": "bun run --cwd playground preview",
+    "typecheck": "bun run --cwd playground typecheck"
+  }
+}
