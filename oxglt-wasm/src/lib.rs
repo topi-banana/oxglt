@@ -4,7 +4,7 @@
 //! the redstone/piston blocks and solid cubes registered), a [`Renderer`] that
 //! can optionally bake a resource pack and shader pack, and [`RenderedImage`].
 //! Block states are passed as strings such as `"sticky_piston[facing=east]"`;
-//! see [`state`] for the accepted syntax.
+//! see `state` for the accepted syntax.
 
 use oxglt_core::{
     block::{Block, ConductorArgs},

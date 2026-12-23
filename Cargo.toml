@@ -26,4 +26,3 @@ ratatui = "0.30.2"
 
 [patch.crates-io]
 ir-assert = { path = "vendor/ir-assert" }
-

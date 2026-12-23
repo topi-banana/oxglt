@@ -1,0 +1,10 @@
+[files]
+extend-exclude = ["target", "**/target", "node_modules", "playground/dist"]
+
+[default.extend-words]
+iz = "iz"
+paeth = "paeth"
+lits = "lits"
+
+[default.extend-identifiers]
+PNGs = "PNGs"
