@@ -659,4 +659,53 @@ mod tests {
             c.get_block_state(pos(1, y, 0)).unwrap()
         ));
     }
+    #[test]
+    fn sticky_piston_pulse_observer_sees_note_block_change() {
+        use crate::piston::piston_state;
+        use crate::tnt::TNT_DEFAULT_STATE;
+        let y = 2;
+        let mut c = cluster();
+        c.set_block(pos(0, y, 0), TNT_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(1, y, 0),
+            observer::observer_state(Direction::North, false),
+            3,
+        );
+        c.set_block(pos(2, y, 0), piston_state(Direction::West, false, true), 3);
+        c.set_block(
+            pos(-2, y, 0),
+            piston_state(Direction::East, false, false),
+            3,
+        );
+        c.set_block(pos(0, y + 1, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(-1, y + 1, 0),
+            observer::observer_state(Direction::East, false),
+            3,
+        );
+
+        // One-tick activation pulse for the sticky piston.
+        c.set_block(pos(2, y, 1), REDSTONE_BLOCK_STATE, 3);
+        c.tick();
+        c.set_block(pos(2, y, 1), BlockState::AIR, 3);
+        c.tick();
+        assert_eq!(
+            note_block_instrument(c.get_block_state(pos(0, y + 1, 0)).unwrap()),
+            NoteBlockInstrument::Basedrum
+        );
+
+        // Observer reacts after the usual two-tick delay and then resets.
+        let mut saw_powered = false;
+        for _ in 0..4 {
+            c.tick();
+            if observer::observer_powered(c.get_block_state(pos(-1, y + 1, 0)).unwrap()) {
+                saw_powered = true;
+                break;
+            }
+        }
+        assert!(
+            saw_powered,
+            "observer should pulse after the note block changes"
+        );
+    }
 }
