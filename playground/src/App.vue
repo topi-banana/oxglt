@@ -763,6 +763,11 @@ return renderer.render(world, {
                   <code>lit</code>
                 </li>
                 <li>
+                  <code>note_block</code>: <code>instrument</code> (27 instruments),
+                  <code>powered</code>, <code>note=0..24</code>; <code>tnt</code>:
+                  <code>unstable</code>
+                </li>
+                <li>
                   <code>piston_head</code>, <code>moving_piston</code>: usually created by pistons
                   (<code>facing</code>, <code>type=normal|sticky</code>, <code>short</code>)
                 </li>

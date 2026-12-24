@@ -55,6 +55,8 @@ export const Blocks: Readonly<{
   OBSERVER: 'observer';
   PISTON: 'piston';
   STICKY_PISTON: 'sticky_piston';
+  NOTE_BLOCK: 'note_block';
+  TNT: 'tnt';
 }>;
 
 export const Directions: Readonly<{
