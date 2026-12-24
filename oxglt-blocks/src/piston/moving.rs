@@ -167,9 +167,7 @@ pub fn entity_at<const N: usize>(
     pos: BlockPos,
 ) -> Option<PistonMovingBlockEntity> {
     cluster
-        .get_block_entity(pos)?
-        .as_any()
-        .downcast_ref::<PistonMovingBlockEntity>()
+        .find_entity_at::<PistonMovingBlockEntity>(pos)
         .copied()
 }
 

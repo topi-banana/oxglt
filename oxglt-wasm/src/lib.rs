@@ -386,6 +386,42 @@ mod tests {
     }
 
     #[test]
+    fn tnt_duper_restores_blocks_and_primes_tnt() {
+        let y = 2;
+        let mut world = World::new();
+        for (x, y, z, state) in [
+            (0, y, 0, "tnt"),
+            (1, y, 0, "observer[facing=north]"),
+            (2, y, 0, "sticky_piston[facing=west]"),
+            (-2, y, 0, "piston[facing=east]"),
+            (0, y + 1, 0, "note_block"),
+            (-1, y + 1, 0, "observer[facing=east]"),
+            (0, y - 1, 1, "stone"),
+            (1, y, 1, "redstone_block"),
+            (0, y, 1, "redstone_wire"),
+            (-1, y, 1, "note_block"),
+        ] {
+            world.try_set_block(x, y, z, state).unwrap();
+        }
+
+        // Activation pulse for the sticky piston.
+        world.try_set_block(2, y, 1, "redstone_block").unwrap();
+        world.tick(1);
+        world.try_set_block(2, y, 1, "air").unwrap();
+        world.tick(12);
+
+        assert_eq!(world.get_block(-1, y, 0), "air");
+        assert_eq!(world.get_block(0, y, 0), "tnt[unstable=false]");
+        assert_eq!(
+            world.get_block(1, y, 0),
+            "observer[facing=north,powered=false]"
+        );
+        assert!(
+            oxglt_blocks::tnt::primed_tnt_at(&world.cluster, BlockPos::new(-1, y, 0)).is_some()
+        );
+    }
+
+    #[test]
     fn render_smoke() {
         let mut world = World::new();
         world.try_fill(-1, 0, -1, 1, 0, 1, "stone").unwrap();

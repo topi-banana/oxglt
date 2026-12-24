@@ -32,8 +32,8 @@ fn draws_inspector_and_world() {
     assert!(text.contains("(2, 1, 0)"));
     assert!(text.contains("Log"));
     assert!(text.contains("top (XZ)"));
-    // The placed wire is drawn in the y=1 plane, surrounded by air.
-    assert!(text.contains('•'));
+    // An isolated placed wire gets vanilla's cross placement state.
+    assert!(text.contains('┼'));
     assert!(text.contains('·'));
 
     // The floor below is visible one layer down.

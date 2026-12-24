@@ -72,15 +72,16 @@ fn wire_breaks_when_support_removed() {
 }
 
 #[test]
-fn wire_connects_to_signal_source_and_climbs_steps() {
+fn wire_connects_to_signal_source_and_climbs_to_wire_above_step() {
     let mut c = cluster();
     c.set_block(pos(0, 0, 0), SOLID, 3);
+    c.set_block(pos(-1, 0, 0), SOLID, 3);
+    c.set_block(pos(1, 1, 0), SOLID, 3);
+    // A wire on top of the step is what makes the main wire climb up it.
+    c.set_block(pos(1, 2, 0), DEFAULT_WIRE, 3);
     c.set_block(pos(0, 1, 0), DEFAULT_WIRE, 3);
     // Torch to the west -> SIDE connection.
-    c.set_block(pos(-1, 0, 0), SOLID, 3);
     c.set_block(pos(-1, 1, 0), torch_state(true), 3);
-    // Solid step to the east with a free top -> UP connection.
-    c.set_block(pos(1, 1, 0), SOLID, 3);
 
     let wire = WireState::decode(c.get_block_state(pos(0, 1, 0)).unwrap());
     assert_eq!(wire.west, RedstoneSide::Side);
@@ -602,18 +603,25 @@ fn wire_updates_shape_without_neighbor_flag() {
     c.set_block(pos(0, 1, 0), DEFAULT_WIRE, 3);
     c.set_block(pos(-1, 0, 0), SOLID, 3);
 
+    // An isolated placed wire gets the cross state from placement's
+    // `getStateForPlacement` (`crossState` input); vanilla connects both axes.
     let before = WireState::decode(c.get_block_state(pos(0, 1, 0)).unwrap());
-    assert_eq!(before.west, RedstoneSide::None);
+    assert!(before.west.is_connected());
+    assert!(before.north.is_connected());
 
     // Internal state changes use flag 2 only; vanilla still sends shape
     // updates to neighbors.
     c.set_block(pos(-1, 1, 0), torch_state(true), 2);
     let connected = WireState::decode(c.get_block_state(pos(0, 1, 0)).unwrap());
     assert_eq!(connected.west, RedstoneSide::Side);
+    assert_eq!(connected.north, RedstoneSide::None);
+    assert_eq!(connected.south, RedstoneSide::None);
 
     c.set_block(pos(-1, 1, 0), BlockState::AIR, 2);
     let disconnected = WireState::decode(c.get_block_state(pos(0, 1, 0)).unwrap());
-    assert_eq!(disconnected.west, RedstoneSide::None);
+    assert_eq!(disconnected.west, RedstoneSide::Side);
+    assert_eq!(disconnected.north, RedstoneSide::Side);
+    assert_eq!(disconnected.south, RedstoneSide::Side);
 }
 
 #[test]
