@@ -188,15 +188,19 @@ impl PistonBaseBlock {
             cluster.set_block(pos, BlockState::AIR, 82);
         }
 
-        // Vanilla runs `updateIndirectNeighbourShapes`/`updateNeighbourShapes`
-        // over the vacated positions here; without a shape system the neighbor
-        // pass below covers those updates (the engine's wires refresh on
-        // `neighbor_changed`).
+        // `PistonBaseBlock#moveBlocks` updates the indirect/direct shapes of
+        // every vacated position after writing the air blocks.
+        for &(pos, old_state) in &delete_after_move {
+            cluster.update_indirect_neighbour_shapes(pos, old_state, 2);
+            cluster.update_neighbour_shapes(pos, BlockState::AIR, 2);
+            cluster.update_indirect_neighbour_shapes(pos, BlockState::AIR, 2);
+        }
 
         let mut update_index = 0;
         for &pos in to_destroy.iter().rev() {
             let state = to_update[update_index];
             update_index += 1;
+            cluster.update_indirect_neighbour_shapes(pos, state, 2);
             cluster.update_neighbors_at(pos, state);
         }
 
@@ -280,7 +284,7 @@ impl<const N: usize> Block<N> for PistonBaseBlock {
                 true,
             )));
             cluster.update_neighbors_at(pos, moving);
-            // `movingPistonState.updateNeighbourShapes`: no shape system yet.
+            cluster.update_neighbour_shapes(pos, moving, 2);
 
             if self.sticky {
                 let two_pos = arm_pos.relative(direction);

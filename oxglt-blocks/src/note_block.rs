@@ -11,13 +11,13 @@ use alloc::string::String;
 use oxglt_core::{
     block::{
         Block, ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, PushReaction,
-        TriggerEventArgs,
+        TriggerEventArgs, UpdateShapeArgs,
     },
     block_entity::{BlockEntity, BlockEntityTickArgs},
     cluster::Cluster,
     palette::Palette,
 };
-use oxglt_util::{blockstate::BlockState, pos::BlockPos};
+use oxglt_util::{blockstate::BlockState, direction::Axis, pos::BlockPos};
 
 pub use oxglt_core::block::NoteBlockInstrument;
 
@@ -265,18 +265,7 @@ impl<const N: usize> Block<N> for NoteBlock {
     fn neighbor_changed(&self, args: NeighborChangedArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;
-        let mut state = *args.state;
-
-        // `updateShape` along the Y axis refreshes INSTRUMENT when the block
-        // above or below changes. Without a shape system this runs here before
-        // the signal check, matching vanilla's shape update order.
-        if *args.from_pos == pos.above() || *args.from_pos == pos.below() {
-            let updated = set_instrument(cluster, pos, state);
-            if updated != state {
-                cluster.set_block(pos, updated, 2);
-                state = updated;
-            }
-        }
+        let state = *args.state;
 
         let signal = cluster.has_neighbor_signal(pos);
         if signal != note_block_powered(state) {
@@ -285,6 +274,15 @@ impl<const N: usize> Block<N> for NoteBlock {
             }
             let new_state = note_block_with_powered(state, signal);
             cluster.set_block(pos, new_state, 3);
+        }
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        let state = *args.state;
+        if args.direction_to_neighbour.axis() == Axis::Y {
+            set_instrument(args.cluster, *args.position, state)
+        } else {
+            state
         }
     }
 
@@ -342,6 +340,7 @@ impl<const N: usize> Block<N> for NoteBlock {
 mod tests {
     use super::*;
     use crate::redstone::{REDSTONE_BLOCK_STATE, observer};
+    use oxglt_core::block::UPDATE_KNOWN_SHAPE;
     use oxglt_util::direction::Direction;
 
     const HARP: NoteBlockInstrument = NoteBlockInstrument::Harp;
@@ -451,6 +450,52 @@ mod tests {
     }
 
     #[test]
+    fn lower_block_shape_update_runs_without_neighbor_flag() {
+        let mut c = cluster();
+        c.set_block(pos(0, 0, 0), BASEDRUM, 3);
+        c.set_block(pos(0, 1, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        let state = c.get_block_state(pos(0, 1, 0)).unwrap();
+        assert_eq!(note_block_instrument(state), NoteBlockInstrument::Basedrum);
+
+        // Internal state changes use flag 2 only; vanilla still sends shape
+        // updates because UPDATE_KNOWN_SHAPE is clear.
+        c.set_block(pos(0, 0, 0), SNARE, 2);
+        let state = c.get_block_state(pos(0, 1, 0)).unwrap();
+        assert_eq!(note_block_instrument(state), NoteBlockInstrument::Snare);
+
+        // UPDATE_KNOWN_SHAPE suppresses the shape update entirely.
+        c.set_block(pos(0, 0, 0), BASEDRUM, 3 | UPDATE_KNOWN_SHAPE);
+        let state = c.get_block_state(pos(0, 1, 0)).unwrap();
+        assert_eq!(note_block_instrument(state), NoteBlockInstrument::Snare);
+    }
+
+    #[test]
+    fn lower_block_change_notifies_observer_watching_note_block() {
+        for flags in [3, 2] {
+            let mut c = cluster();
+            c.set_block(pos(0, 0, 0), BASEDRUM, 3);
+            c.set_block(pos(0, 1, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+            c.set_block(
+                pos(1, 1, 0),
+                observer::observer_state(Direction::West, false),
+                3,
+            );
+
+            c.set_block(pos(0, 0, 0), SNARE, flags);
+            let state = c.get_block_state(pos(0, 1, 0)).unwrap();
+            assert_eq!(note_block_instrument(state), NoteBlockInstrument::Snare);
+
+            c.tick();
+            c.tick();
+            let observer_state = c.get_block_state(pos(1, 1, 0)).unwrap();
+            assert!(
+                observer::observer_powered(observer_state),
+                "observer should pulse for lower-block flags {flags}"
+            );
+        }
+    }
+
+    #[test]
     fn note_block_on_observer_and_note_block() {
         let mut c = cluster();
         c.set_block(
@@ -536,5 +581,131 @@ mod tests {
         assert_eq!(get_pitch_from_note(12), 1.0);
         assert_eq!(get_pitch_from_note(24), 2.0);
         assert_eq!(get_pitch_from_note(6).to_bits(), 0.70710677f32.to_bits());
+    }
+
+    #[test]
+    fn piston_moves_block_under_note_block_and_observer_pulses() {
+        use crate::piston::piston_state;
+        let y = 5;
+        let mut c = cluster();
+        c.set_block(pos(0, y, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(1, y, 0),
+            observer::observer_state(Direction::West, false),
+            3,
+        );
+        c.set_block(pos(-1, y - 1, 0), SNARE, 3);
+        c.set_block(
+            pos(-2, y - 1, 0),
+            piston_state(Direction::East, false, false),
+            3,
+        );
+        c.set_block(pos(-2, y, 0), REDSTONE_BLOCK_STATE, 3);
+        assert_eq!(c.pending_block_events(), 1);
+
+        for _ in 0..3 {
+            c.tick();
+        }
+        assert_eq!(
+            note_block_instrument(c.get_block_state(pos(0, y, 0)).unwrap()),
+            NoteBlockInstrument::Snare
+        );
+        assert!(!observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+
+        // The observer starts its 2-tick pulse two ticks after the note block
+        // changes during the piston's block-entity tick.
+        c.tick();
+        assert!(!observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+        c.tick();
+        assert!(observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+    }
+
+    #[test]
+    fn piston_pushes_block_away_from_under_note_block_and_observer_pulses() {
+        use crate::piston::piston_state;
+        let y = 5;
+        let mut c = cluster();
+        c.set_block(pos(0, y - 1, 0), SNARE, 3);
+        c.set_block(pos(0, y, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(1, y, 0),
+            observer::observer_state(Direction::West, false),
+            3,
+        );
+        c.set_block(
+            pos(1, y - 1, 0),
+            piston_state(Direction::West, false, false),
+            3,
+        );
+        c.set_block(pos(2, y - 1, 0), REDSTONE_BLOCK_STATE, 3);
+        assert_eq!(c.pending_block_events(), 1);
+
+        for _ in 0..3 {
+            c.tick();
+        }
+        assert_eq!(
+            note_block_instrument(c.get_block_state(pos(0, y, 0)).unwrap()),
+            NoteBlockInstrument::Harp
+        );
+        // The note block changes when the piston arm replaces the pushed block
+        // on tick 1, so the observer has already pulsed by tick 3.
+        assert!(observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+    }
+    #[test]
+    fn sticky_piston_pulse_observer_sees_note_block_change() {
+        use crate::piston::piston_state;
+        use crate::tnt::TNT_DEFAULT_STATE;
+        let y = 2;
+        let mut c = cluster();
+        c.set_block(pos(0, y, 0), TNT_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(1, y, 0),
+            observer::observer_state(Direction::North, false),
+            3,
+        );
+        c.set_block(pos(2, y, 0), piston_state(Direction::West, false, true), 3);
+        c.set_block(
+            pos(-2, y, 0),
+            piston_state(Direction::East, false, false),
+            3,
+        );
+        c.set_block(pos(0, y + 1, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(-1, y + 1, 0),
+            observer::observer_state(Direction::East, false),
+            3,
+        );
+
+        // One-tick activation pulse for the sticky piston.
+        c.set_block(pos(2, y, 1), REDSTONE_BLOCK_STATE, 3);
+        c.tick();
+        c.set_block(pos(2, y, 1), BlockState::AIR, 3);
+        c.tick();
+        assert_eq!(
+            note_block_instrument(c.get_block_state(pos(0, y + 1, 0)).unwrap()),
+            NoteBlockInstrument::Basedrum
+        );
+
+        // Observer reacts after the usual two-tick delay and then resets.
+        let mut saw_powered = false;
+        for _ in 0..4 {
+            c.tick();
+            if observer::observer_powered(c.get_block_state(pos(-1, y + 1, 0)).unwrap()) {
+                saw_powered = true;
+                break;
+            }
+        }
+        assert!(
+            saw_powered,
+            "observer should pulse after the note block changes"
+        );
     }
 }

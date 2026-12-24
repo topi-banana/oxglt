@@ -3,7 +3,7 @@
 use oxglt_core::{
     block::{
         Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
-        PushReaction, SignalArgs,
+        PushReaction, SignalArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
@@ -134,7 +134,7 @@ impl<const N: usize> Block<N> for RepeaterBlock {
     fn neighbor_changed(&self, args: NeighborChangedArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;
-        let mut state = *args.state;
+        let state = *args.state;
         if !diode::can_survive(cluster, pos) {
             // `dropResources` has no item system to drop into yet.
             cluster.remove_block(pos, false);
@@ -144,14 +144,7 @@ impl<const N: usize> Block<N> for RepeaterBlock {
             return;
         }
 
-        // `updateShape` refreshes LOCKED when a side neighbor changes; without a
-        // shape system we refresh it on neighbor changes.
         let locked = self.is_locked(cluster, pos, state);
-        if locked != repeater_locked(state) {
-            state = repeater_with_locked(state, locked);
-            cluster.set_block(pos, state, 2);
-        }
-
         let powered = repeater_powered(state);
         let should_turn_on = self.should_turn_on(cluster, pos, state);
         diode::check_tick_on_neighbor(
@@ -164,6 +157,23 @@ impl<const N: usize> Block<N> for RepeaterBlock {
             powered,
             should_turn_on,
         );
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        let cluster = args.cluster;
+        let pos = *args.position;
+        let state = *args.state;
+        if args.direction_to_neighbour == Direction::Down
+            && !diode::can_survive_on(cluster, *args.neighbor_pos, *args.neighbor_state)
+        {
+            return BlockState::AIR;
+        }
+        if args.direction_to_neighbour.axis() != repeater_facing(state).axis() {
+            let locked = self.is_locked(cluster, pos, state);
+            repeater_with_locked(state, locked)
+        } else {
+            state
+        }
     }
 
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {

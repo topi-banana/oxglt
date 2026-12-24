@@ -9,8 +9,11 @@ use oxglt_util::{
 use crate::{
     block::{
         ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs,
-        OnScheduledTickArgs, SignalArgs, TriggerEventArgs, UPDATE_MOVE_BY_PISTON,
+        OnScheduledTickArgs, SignalArgs, TriggerEventArgs, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE,
+        UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS,
         UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE,
+        UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE, UPDATE_SUPPRESS_DROPS, UpdateIndirectNeighbourShapesArgs,
+        UpdateShapeArgs,
     },
     block_entity::{BlockEntity, BlockEntityTickArgs, PreRemoveSideEffectsArgs},
     chunk::Chunk,
@@ -25,6 +28,27 @@ const MAX_SCHEDULED_TICKS_PER_TICK: usize = 65_536;
 /// `NeighborUpdater#MAX_UPDATE_DEPTH`: neighbor updates deeper than this are
 /// dropped to bound redstone feedback loops.
 const MAX_NEIGHBOR_UPDATE_DEPTH: usize = 512;
+
+/// `BlockBehaviour.UPDATE_SHAPE_ORDER`: order in which a state change sends
+/// shape updates to its six neighbours.
+const UPDATE_SHAPE_ORDER: [Direction; 6] = [
+    Direction::West,
+    Direction::East,
+    Direction::North,
+    Direction::South,
+    Direction::Down,
+    Direction::Up,
+];
+
+/// `NeighborUpdater.UPDATE_ORDER`: order in which neighbor changes are sent.
+const NEIGHBOR_UPDATE_ORDER: [Direction; 6] = [
+    Direction::West,
+    Direction::East,
+    Direction::Down,
+    Direction::Up,
+    Direction::North,
+    Direction::South,
+];
 
 /// `RedstoneTorchBlock#RECENT_TOGGLE_TIMER` / `MAX_RECENT_TOGGLES`.
 const RECENT_TOGGLE_TIMER: u64 = 60;
@@ -46,6 +70,14 @@ enum NeighborUpdate {
         pos: BlockPos,
         source: BlockState,
         from_pos: BlockPos,
+    },
+    ShapeUpdate {
+        pos: BlockPos,
+        direction_to_neighbour: Direction,
+        neighbor_pos: BlockPos,
+        neighbor_state: BlockState,
+        flags: u32,
+        update_limit: u32,
     },
 }
 
@@ -110,6 +142,9 @@ pub struct Cluster<'block, const N: usize> {
     /// queue here instead of recursing, like `CollectingNeighborUpdater`.
     neighbor_running: bool,
     neighbor_pending: Vec<(NeighborUpdate, usize)>,
+    /// Updates queued while another update is running; committed to
+    /// `neighbor_pending` in call order, like `addedThisLayer`.
+    neighbor_added: Vec<(NeighborUpdate, usize)>,
     /// `RedstoneTorchBlock#RECENT_TOGGLES`, keyed per level in vanilla; a
     /// `Cluster` is a single level so it lives here.
     recent_torch_toggles: Vec<TorchToggle>,
@@ -159,6 +194,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
             neighbor_depth: 0,
             neighbor_running: false,
             neighbor_pending: Vec::new(),
+            neighbor_added: Vec::new(),
             recent_torch_toggles: Vec::new(),
             should_signal: AtomicBool::new(true),
             block_events: Vec::new(),
@@ -333,10 +369,22 @@ impl<'block, const N: usize> Cluster<'block, N> {
     }
 
     /// `Level#setBlock(pos, state, flags)`. Runs the block-entity removal
-    /// side effects, `onRemove`/`onPlace` and, when flag `1` is set, notifies
-    /// neighbors. Flag `64` marks piston moves. Returns `false` when the
-    /// position is out of range or the state is unchanged, matching vanilla.
+    /// side effects, `onRemove`/`onPlace`, neighbor updates when flag `1` is
+    /// set, and neighbor shape updates unless flag `16` is set. Flag `64`
+    /// marks piston moves. Returns `false` when the position is out of range
+    /// or the state is unchanged, matching vanilla.
     pub fn set_block(&mut self, pos: BlockPos, state: BlockState, flags: u32) -> bool {
+        self.set_block_with_limit(pos, state, flags, UPDATE_LIMIT)
+    }
+
+    /// `Level#setBlock(pos, state, flags, updateLimit)`.
+    fn set_block_with_limit(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        flags: u32,
+        update_limit: u32,
+    ) -> bool {
         let Some(old_state) = self.set_block_state(pos, state) else {
             return false;
         };
@@ -386,11 +434,126 @@ impl<'block, const N: usize> Cluster<'block, N> {
             });
         }
 
-        if (flags & 1) != 0 {
-            self.update_neighbors_at(pos, state);
+        if (flags & UPDATE_NEIGHBORS) != 0 {
+            self.update_neighbors_at(pos, old_state);
+        }
+
+        // `Level#setBlock`: shape updates run unless `UPDATE_KNOWN_SHAPE` is
+        // set. The flags passed on clear both `UPDATE_NEIGHBORS` and
+        // `UPDATE_SUPPRESS_DROPS` (`flags & -34`).
+        if (flags & UPDATE_KNOWN_SHAPE) == 0 && update_limit > 0 {
+            let shape_flags = flags & !(UPDATE_NEIGHBORS | UPDATE_SUPPRESS_DROPS);
+            let shape_limit = update_limit - 1;
+            self.update_indirect_neighbour_shapes_with_limit(
+                pos,
+                old_state,
+                shape_flags,
+                shape_limit,
+            );
+            self.update_neighbour_shapes_with_limit(pos, state, shape_flags, shape_limit);
+            self.update_indirect_neighbour_shapes_with_limit(pos, state, shape_flags, shape_limit);
         }
 
         true
+    }
+
+    /// `BlockState#updateNeighbourShapes(LevelAccessor, BlockPos, int)`.
+    pub fn update_neighbour_shapes(&mut self, pos: BlockPos, state: BlockState, flags: u32) {
+        self.update_neighbour_shapes_with_limit(pos, state, flags, UPDATE_LIMIT);
+    }
+
+    /// `BlockState#updateNeighbourShapes(..., int updateLimit)`: sends a shape
+    /// update from `pos` to each of its six neighbours in `UPDATE_SHAPE_ORDER`.
+    fn update_neighbour_shapes_with_limit(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        flags: u32,
+        update_limit: u32,
+    ) {
+        for direction in UPDATE_SHAPE_ORDER {
+            self.neighbor_shape_changed(
+                direction.opposite(),
+                pos.relative(direction),
+                pos,
+                state,
+                flags,
+                update_limit,
+            );
+        }
+    }
+
+    /// `LevelAccessor#neighborShapeChanged`: queues a shape update for `pos`.
+    pub fn neighbor_shape_changed(
+        &mut self,
+        direction_to_neighbour: Direction,
+        pos: BlockPos,
+        neighbor_pos: BlockPos,
+        neighbor_state: BlockState,
+        flags: u32,
+        update_limit: u32,
+    ) {
+        self.add_and_run_neighbor_update(NeighborUpdate::ShapeUpdate {
+            pos,
+            direction_to_neighbour,
+            neighbor_pos,
+            neighbor_state,
+            flags,
+            update_limit,
+        });
+    }
+
+    /// `BlockState#updateIndirectNeighbourShapes(LevelAccessor, BlockPos, int)`.
+    pub fn update_indirect_neighbour_shapes(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        flags: u32,
+    ) {
+        self.update_indirect_neighbour_shapes_with_limit(pos, state, flags, UPDATE_LIMIT);
+    }
+
+    /// `BlockState#updateIndirectNeighbourShapes(..., int updateLimit)`.
+    fn update_indirect_neighbour_shapes_with_limit(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        flags: u32,
+        update_limit: u32,
+    ) {
+        if let Some(block) = self.palette.get(state) {
+            block.update_indirect_neighbour_shapes(UpdateIndirectNeighbourShapesArgs {
+                cluster: self,
+                state: &state,
+                position: &pos,
+                flags,
+                update_limit,
+            });
+        }
+    }
+
+    /// `Block#updateFromNeighbourShapes`: folds `updateShape` over the six
+    /// neighbours in `UPDATE_SHAPE_ORDER` without writing to the world.
+    pub fn update_from_neighbour_shapes(&mut self, pos: BlockPos, state: BlockState) -> BlockState {
+        let mut new_state = state;
+        for direction in UPDATE_SHAPE_ORDER {
+            let neighbor_pos = pos.relative(direction);
+            let neighbor_state = self
+                .get_block_state(neighbor_pos)
+                .unwrap_or(BlockState::AIR);
+            let Some(block) = self.palette.get(new_state) else {
+                continue;
+            };
+            new_state = block.update_shape(UpdateShapeArgs {
+                cluster: self,
+                state: &new_state,
+                position: &pos,
+                direction_to_neighbour: direction,
+                neighbor_pos: &neighbor_pos,
+                neighbor_state: &neighbor_state,
+            });
+        }
+        new_state
     }
 
     /// `BlockState#is(Block)`: whether two states share a block implementation.
@@ -472,7 +635,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
         source: BlockState,
         skip_facing: Direction,
     ) {
-        for direction in Direction::ALL {
+        for direction in NEIGHBOR_UPDATE_ORDER {
             if direction != skip_facing {
                 self.neighbor_changed_at(pos.relative(direction), source, pos);
             }
@@ -485,7 +648,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
     /// depth so the `MAX_NEIGHBOR_UPDATE_DEPTH` cap matches recursive vanilla.
     fn add_and_run_neighbor_update(&mut self, update: NeighborUpdate) {
         if self.neighbor_running {
-            self.neighbor_pending.push((update, self.neighbor_depth));
+            self.neighbor_added.push((update, self.neighbor_depth));
             return;
         }
         self.neighbor_running = true;
@@ -495,7 +658,18 @@ impl<'block, const N: usize> Cluster<'block, N> {
     }
 
     fn run_neighbor_updates(&mut self) {
-        while let Some((update, depth)) = self.neighbor_pending.pop() {
+        loop {
+            // `CollectingNeighborUpdater#runUpdates`: commit updates queued
+            // during the previous operation in call order.
+            if !self.neighbor_added.is_empty() {
+                let added = core::mem::take(&mut self.neighbor_added);
+                for update in added.into_iter().rev() {
+                    self.neighbor_pending.push(update);
+                }
+            }
+            let Some((update, depth)) = self.neighbor_pending.pop() else {
+                break;
+            };
             if depth >= MAX_NEIGHBOR_UPDATE_DEPTH {
                 continue;
             }
@@ -503,9 +677,9 @@ impl<'block, const N: usize> Cluster<'block, N> {
 
             match update {
                 NeighborUpdate::Neighbors { pos, source } => {
-                    // Push reversed so neighbors pop in `Direction.values()`
-                    // order, matching the recursive walk.
-                    for direction in Direction::ALL.iter().rev() {
+                    // Push reversed so neighbors pop in
+                    // `NeighborUpdater.UPDATE_ORDER`.
+                    for direction in NEIGHBOR_UPDATE_ORDER.iter().rev() {
                         self.neighbor_pending.push((
                             NeighborUpdate::Changed {
                                 pos: pos.relative(*direction),
@@ -531,6 +705,55 @@ impl<'block, const N: usize> Cluster<'block, N> {
                             source,
                             from_pos: &from_pos,
                         });
+                    }
+                }
+                NeighborUpdate::ShapeUpdate {
+                    pos,
+                    direction_to_neighbour,
+                    neighbor_pos,
+                    neighbor_state,
+                    flags,
+                    update_limit,
+                } => {
+                    let Some(current_state) = self.get_block_state(pos) else {
+                        continue;
+                    };
+                    let Some(block) = self.palette.get(current_state) else {
+                        continue;
+                    };
+                    // `NeighborUpdater#executeShapeUpdate`: flag 128 skips
+                    // shape updates to redstone wire.
+                    if (flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE) != 0
+                        && block.is_redstone_wire(current_state)
+                    {
+                        continue;
+                    }
+                    let new_state = block.update_shape(UpdateShapeArgs {
+                        cluster: self,
+                        state: &current_state,
+                        position: &pos,
+                        direction_to_neighbour,
+                        neighbor_pos: &neighbor_pos,
+                        neighbor_state: &neighbor_state,
+                    });
+                    if new_state != current_state {
+                        if new_state == BlockState::AIR {
+                            // `Block.updateOrDestroy` -> `destroyBlock`, which
+                            // replaces the block with flag 3.
+                            self.set_block_with_limit(
+                                pos,
+                                BlockState::AIR,
+                                UPDATE_NEIGHBORS | UPDATE_CLIENTS,
+                                update_limit,
+                            );
+                        } else {
+                            self.set_block_with_limit(
+                                pos,
+                                new_state,
+                                flags & !UPDATE_SUPPRESS_DROPS,
+                                update_limit,
+                            );
+                        }
                     }
                 }
             }

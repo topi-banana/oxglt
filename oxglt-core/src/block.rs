@@ -199,6 +199,8 @@ pub const UPDATE_MOVE_BY_PISTON: u32 = 64;
 pub const UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE: u32 = 128;
 pub const UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS: u32 = 256;
 pub const UPDATE_SKIP_ON_PLACE: u32 = 512;
+/// `Block.UPDATE_LIMIT`: default `Level#setBlock` shape-update recursion cap.
+pub const UPDATE_LIMIT: u32 = 512;
 
 /// `net.minecraft.world.level.material.PushReaction`: how a block reacts to
 /// being pushed by a piston. The 26.3 release renames `NORMAL` to `PUSH_PULL`
@@ -234,6 +236,28 @@ pub trait Block<const N: usize> {
 
     /// `BlockBehaviour#neighborChanged`.
     fn neighbor_changed(&self, _args: NeighborChangedArgs<'_, '_, N>) {}
+
+    /// `BlockBehaviour#updateShape`: recomputes this block's state after a
+    /// neighbour's state changed. Vanilla runs this independently of
+    /// `UPDATE_NEIGHBORS` unless `UPDATE_KNOWN_SHAPE` is set.
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        *args.state
+    }
+
+    /// `BlockBehaviour#updateIndirectNeighbourShapes`: sends shape updates to
+    /// blocks that are not face-adjacent (used by redstone wire and pistons).
+    fn update_indirect_neighbour_shapes(
+        &self,
+        _args: UpdateIndirectNeighbourShapesArgs<'_, '_, N>,
+    ) {
+    }
+
+    /// `BlockState#is(Blocks.REDSTONE_WIRE)`, used by
+    /// `NeighborUpdater#executeShapeUpdate` to honor
+    /// `UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE`.
+    fn is_redstone_wire(&self, _state: BlockState) -> bool {
+        false
+    }
 
     /// `BlockBehaviour#tick` (a scheduled block tick).
     fn on_scheduled_tick(&self, _args: OnScheduledTickArgs<'_, '_, N>) {}
@@ -346,6 +370,30 @@ pub struct NeighborChangedArgs<'a, 'block, const N: usize> {
     /// `Block`; a state carries the same type identity and works for air).
     pub source: BlockState,
     pub from_pos: &'a BlockPos,
+}
+
+/// Arguments for [`Block::update_shape`], mirroring
+/// `BlockBehaviour#updateShape(BlockState, LevelReader, ..., BlockPos,
+/// Direction, BlockPos, BlockState, RandomSource)`.
+pub struct UpdateShapeArgs<'a, 'block, const N: usize> {
+    pub cluster: &'a mut Cluster<'block, N>,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
+    /// Direction from this block toward the neighbour whose state changed.
+    pub direction_to_neighbour: Direction,
+    pub neighbor_pos: &'a BlockPos,
+    pub neighbor_state: &'a BlockState,
+}
+
+/// Arguments for [`Block::update_indirect_neighbour_shapes`], mirroring
+/// `BlockBehaviour#updateIndirectNeighbourShapes(BlockState, LevelAccessor,
+/// BlockPos, int, int)`.
+pub struct UpdateIndirectNeighbourShapesArgs<'a, 'block, const N: usize> {
+    pub cluster: &'a mut Cluster<'block, N>,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
+    pub flags: u32,
+    pub update_limit: u32,
 }
 
 pub struct OnScheduledTickArgs<'a, 'block, const N: usize> {

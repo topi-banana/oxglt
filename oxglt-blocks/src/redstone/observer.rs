@@ -2,13 +2,12 @@
 //!
 //! The observer watches the block toward `FACING` and emits a 2-tick pulse from
 //! its back (`FACING.getOpposite()`) when that block changes. Vanilla detects the
-//! change through `updateShape`; without a shape system we use `neighborChanged`
-//! from the watched position, the same channel the rest of the crate approximates
-//! shape updates with.
+//! change through `updateShape`.
 
 use oxglt_core::{
     block::{
-        Block, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, SignalArgs,
+        Block, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, SignalArgs, UPDATE_CLIENTS,
+        UPDATE_KNOWN_SHAPE, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
@@ -96,7 +95,7 @@ impl<const N: usize> Block<N> for ObserverBlock {
         // moved by a piston emits a pulse after its usual delay.
         if observer_powered(state) && !cluster.has_scheduled_block_tick(pos, state) {
             let new_state = observer_with_powered(state, false);
-            cluster.set_block(pos, new_state, 2);
+            cluster.set_block(pos, new_state, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE);
             diode::notify_powered_change(cluster, pos, new_state, observer_facing(state));
         } else if args.moved_by_piston && !observer_powered(state) {
             self.start_signal(cluster, pos, state);
@@ -116,14 +115,12 @@ impl<const N: usize> Block<N> for ObserverBlock {
         }
     }
 
-    fn neighbor_changed(&self, args: NeighborChangedArgs<'_, '_, N>) {
-        let cluster = args.cluster;
-        let pos = *args.position;
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
         let state = *args.state;
-        let watched = pos.relative(observer_facing(state));
-        if *args.from_pos == watched && !observer_powered(state) {
-            self.start_signal(cluster, pos, state);
+        if observer_facing(state) == args.direction_to_neighbour && !observer_powered(state) {
+            self.start_signal(args.cluster, *args.position, state);
         }
+        state
     }
 
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
