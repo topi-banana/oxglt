@@ -10,7 +10,7 @@
 use oxglt_core::{
     block::{
         Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
-        PushReaction, SignalArgs,
+        PushReaction, SignalArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
     scheduler::TickPriority,
@@ -228,6 +228,17 @@ impl<const N: usize> Block<N> for ComparatorBlock {
             return;
         }
         self.check_tick_on_neighbor(cluster, pos, state);
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        let state = *args.state;
+        if args.direction_to_neighbour == Direction::Down
+            && !diode::can_survive_on(args.cluster, *args.neighbor_pos, *args.neighbor_state)
+        {
+            BlockState::AIR
+        } else {
+            state
+        }
     }
 
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {

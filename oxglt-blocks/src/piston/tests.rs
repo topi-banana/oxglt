@@ -706,3 +706,16 @@ fn moved_observer_pulses_when_pushed_by_piston() {
     c.tick();
     assert!(observer_powered(at(&c, pos(2, 1, 0))));
 }
+
+#[test]
+fn removing_base_breaks_head_without_neighbor_flag() {
+    let mut c = setup(false);
+    power_on(&mut c);
+    for _ in 0..3 {
+        c.tick();
+    }
+    assert!(is_piston_head(at(&c, pos(1, 1, 0))));
+    // Flag 2 alone still sends a shape update to the head.
+    c.set_block(pos(0, 1, 0), BlockState::AIR, 2);
+    assert_eq!(at(&c, pos(1, 1, 0)), BlockState::AIR);
+}

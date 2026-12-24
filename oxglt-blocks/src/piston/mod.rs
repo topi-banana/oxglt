@@ -13,7 +13,7 @@ pub mod sticky;
 pub mod structure;
 
 use oxglt_core::{
-    block::{CanSurviveArgs, PushReaction, UPDATE_SUPPRESS_DROPS},
+    block::{PushReaction, UPDATE_SUPPRESS_DROPS},
     cluster::Cluster,
     palette::Palette,
 };
@@ -230,31 +230,13 @@ pub fn is_pushable<const N: usize>(
     !has_block_entity(cluster, state)
 }
 
-/// `Block#updateFromNeighbourShapes`. There is no shape system yet, so this
-/// approximates shape-driven breaking with `canSurvive`: a block that can no
-/// longer survive at `pos` turns to air, like `updateShape` returning air.
-/// Every pushable block registered today survives anywhere, so this is the
-/// identity for them.
+/// `Block#updateFromNeighbourShapes`.
 pub fn update_from_neighbour_shapes<const N: usize>(
-    cluster: &Cluster<'_, N>,
+    cluster: &mut Cluster<'_, N>,
     state: BlockState,
     pos: BlockPos,
 ) -> BlockState {
-    if state == BlockState::AIR {
-        return state;
-    }
-    let Some(block) = cluster.palette().get(state) else {
-        return state;
-    };
-    if block.can_survive(CanSurviveArgs {
-        cluster,
-        state: &state,
-        position: &pos,
-    }) {
-        state
-    } else {
-        BlockState::AIR
-    }
+    cluster.update_from_neighbour_shapes(pos, state)
 }
 
 /// `Block#updateOrDestroy`: apply a shape-updated state, destroying the block

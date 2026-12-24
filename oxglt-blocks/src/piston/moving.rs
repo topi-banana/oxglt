@@ -9,7 +9,7 @@ use oxglt_core::{
 };
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
-use super::{is_moving_piston, update_from_neighbour_shapes, update_or_destroy};
+use super::{is_moving_piston, update_or_destroy};
 
 pub struct MovingPistonBlock;
 
@@ -86,7 +86,7 @@ impl PistonMovingBlockEntity {
         let new_state = if self.source {
             BlockState::AIR
         } else {
-            update_from_neighbour_shapes(cluster, self.moved_state, pos)
+            cluster.update_from_neighbour_shapes(pos, self.moved_state)
         };
         // `setBlockAndUpdate` then `neighborChanged(pos, newState.getBlock())`.
         cluster.set_block(pos, new_state, 3);
@@ -143,7 +143,7 @@ impl<const N: usize> BlockEntity<N> for PistonMovingBlockEntity {
             cluster.remove_block_entity(pos);
             self.removed = true;
             if is_moving_piston(cluster.get_block_state(pos).unwrap_or(BlockState::AIR)) {
-                let new_state = update_from_neighbour_shapes(cluster, self.moved_state, pos);
+                let new_state = cluster.update_from_neighbour_shapes(pos, self.moved_state);
                 if new_state == BlockState::AIR {
                     cluster.set_block(pos, self.moved_state, 340);
                     update_or_destroy(cluster, self.moved_state, new_state, pos, 3);

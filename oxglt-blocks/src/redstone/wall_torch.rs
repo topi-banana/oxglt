@@ -2,8 +2,8 @@
 
 use oxglt_core::{
     block::{
-        Block, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, PushReaction,
-        SignalArgs,
+        Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
+        PushReaction, SignalArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
@@ -60,6 +60,19 @@ pub const fn wall_torch_with_lit(state: BlockState, lit: bool) -> BlockState {
 }
 
 impl WallRedstoneTorchBlock {
+    fn can_survive_at<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+        pos: BlockPos,
+        facing: Direction,
+    ) -> bool {
+        let relative_pos = pos.relative(facing.opposite());
+        let relative_state = cluster
+            .get_block_state(relative_pos)
+            .unwrap_or(BlockState::AIR);
+        cluster.is_face_sturdy(relative_pos, relative_state, facing)
+    }
+
     /// Wall torch: powered by the block it is attached to (behind `FACING`).
     fn has_neighbor_signal<const N: usize>(
         &self,
@@ -100,6 +113,23 @@ impl<const N: usize> Block<N> for WallRedstoneTorchBlock {
         let state = *args.state;
         let has_signal = self.has_neighbor_signal(cluster, pos, state);
         neighbor_changed_torch(cluster, pos, state, wall_torch_lit(state), has_signal);
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        let state = *args.state;
+        let facing = wall_torch_facing(state);
+        if args.direction_to_neighbour.opposite() == facing
+            && !self.can_survive_at(args.cluster, *args.position, facing)
+        {
+            BlockState::AIR
+        } else {
+            state
+        }
+    }
+
+    fn can_survive(&self, args: CanSurviveArgs<'_, N>) -> bool {
+        let state = *args.state;
+        self.can_survive_at(args.cluster, *args.position, wall_torch_facing(state))
     }
 
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {

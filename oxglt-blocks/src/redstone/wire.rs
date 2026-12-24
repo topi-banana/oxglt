@@ -3,7 +3,7 @@
 use oxglt_core::{
     block::{
         Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, PushReaction,
-        SignalArgs,
+        SignalArgs, UpdateIndirectNeighbourShapesArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
@@ -73,6 +73,26 @@ impl WireState {
             _ => RedstoneSide::None,
         }
     }
+
+    /// `state.setValue(PROPERTY_BY_DIRECTION.get(direction), side)`.
+    pub const fn with_side(mut self, direction: Direction, side: RedstoneSide) -> Self {
+        match direction {
+            Direction::North => self.north = side,
+            Direction::East => self.east = side,
+            Direction::South => self.south = side,
+            Direction::West => self.west = side,
+            _ => {}
+        }
+        self
+    }
+}
+
+fn is_cross(state: BlockState) -> bool {
+    let wire = WireState::decode(state);
+    wire.north.is_connected()
+        && wire.east.is_connected()
+        && wire.south.is_connected()
+        && wire.west.is_connected()
 }
 
 /// `getWireSignal`: the POWER of a wire state, or 0 for anything else.
@@ -299,15 +319,100 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
             return;
         }
 
-        // Vanilla refreshes connections through shape updates; until a shape
-        // system exists we refresh them on neighbor changes, which covers the
-        // common cases.
-        let connected = self.connection_state(cluster, pos, state);
-        if connected != state {
-            cluster.set_block(pos, connected, 2);
+        self.update_power_strength(cluster, pos, state);
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        let cluster = args.cluster;
+        let pos = *args.position;
+        let state = *args.state;
+        match args.direction_to_neighbour {
+            Direction::Down => {
+                let below = *args.neighbor_pos;
+                if cluster.is_face_sturdy(below, *args.neighbor_state, Direction::Up) {
+                    state
+                } else {
+                    BlockState::AIR
+                }
+            }
+            Direction::Up => self.connection_state(cluster, pos, state),
+            direction => {
+                let side_connection = self.wire_connection_state(cluster, pos, direction);
+                let current = WireState::decode(state).side(direction);
+                if side_connection.is_connected() == current.is_connected() && !is_cross(state) {
+                    WireState::decode(state)
+                        .with_side(direction, side_connection)
+                        .encode()
+                } else {
+                    let cross = WireState::decode(state)
+                        .with_side(Direction::North, RedstoneSide::Side)
+                        .with_side(Direction::East, RedstoneSide::Side)
+                        .with_side(Direction::South, RedstoneSide::Side)
+                        .with_side(Direction::West, RedstoneSide::Side)
+                        .with_side(direction, side_connection);
+                    self.connection_state(cluster, pos, cross.encode())
+                }
+            }
         }
-        let current = cluster.get_block_state(pos).unwrap_or(state);
-        self.update_power_strength(cluster, pos, current);
+    }
+
+    fn update_indirect_neighbour_shapes(&self, args: UpdateIndirectNeighbourShapesArgs<'_, '_, N>) {
+        let cluster = args.cluster;
+        let pos = *args.position;
+        let state = *args.state;
+        let flags = args.flags;
+        let update_limit = args.update_limit;
+        for direction in Direction::HORIZONTAL {
+            let connection = WireState::decode(state).side(direction);
+            if connection == RedstoneSide::None {
+                continue;
+            }
+            let neighbor_pos = pos.relative(direction);
+            let neighbor_state = cluster
+                .get_block_state(neighbor_pos)
+                .unwrap_or(BlockState::AIR);
+            if is_wire(neighbor_state) {
+                continue;
+            }
+
+            let down_pos = neighbor_pos.below();
+            let down_state = cluster.get_block_state(down_pos).unwrap_or(BlockState::AIR);
+            if is_wire(down_state) {
+                let neighbor_of_wire = down_pos.relative(direction.opposite());
+                let neighbor_of_wire_state = cluster
+                    .get_block_state(neighbor_of_wire)
+                    .unwrap_or(BlockState::AIR);
+                cluster.neighbor_shape_changed(
+                    direction.opposite(),
+                    down_pos,
+                    neighbor_of_wire,
+                    neighbor_of_wire_state,
+                    flags,
+                    update_limit,
+                );
+            }
+
+            let up_pos = neighbor_pos.above();
+            let up_state = cluster.get_block_state(up_pos).unwrap_or(BlockState::AIR);
+            if is_wire(up_state) {
+                let neighbor_of_wire = up_pos.relative(direction.opposite());
+                let neighbor_of_wire_state = cluster
+                    .get_block_state(neighbor_of_wire)
+                    .unwrap_or(BlockState::AIR);
+                cluster.neighbor_shape_changed(
+                    direction.opposite(),
+                    up_pos,
+                    neighbor_of_wire,
+                    neighbor_of_wire_state,
+                    flags,
+                    update_limit,
+                );
+            }
+        }
+    }
+
+    fn is_redstone_wire(&self, _state: BlockState) -> bool {
+        true
     }
 
     fn can_survive(&self, args: CanSurviveArgs<'_, N>) -> bool {

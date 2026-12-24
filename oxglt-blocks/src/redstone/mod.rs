@@ -72,6 +72,11 @@ impl RedstoneSide {
     pub const fn index(self) -> u32 {
         self as u32
     }
+
+    /// `RedstoneSide#isConnected`: `SIDE` and `UP` connect.
+    pub const fn is_connected(self) -> bool {
+        !matches!(self, RedstoneSide::None)
+    }
 }
 
 // Wire: NORTH, EAST, SOUTH, WEST (each 3 values) then POWER (16 values).

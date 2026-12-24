@@ -8,6 +8,7 @@ use oxglt_core::{
 use oxglt_util::{direction::Direction, pos::BlockPos};
 use repeater::{is_repeater, repeater_locked, repeater_powered, repeater_state};
 use torch::{torch_lit, torch_state};
+use wall_torch::wall_torch_state;
 use wire::{WireState, wire_power};
 
 /// A full solid cube: a redstone conductor used as support/power target.
@@ -592,4 +593,110 @@ fn redstone_block_powers_and_turns_off_attached_torch() {
     c.tick();
     c.tick();
     assert!(!torch_lit(c.get_block_state(pos(0, 1, 0)).unwrap()));
+}
+
+#[test]
+fn wire_updates_shape_without_neighbor_flag() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), SOLID, 3);
+    c.set_block(pos(0, 1, 0), DEFAULT_WIRE, 3);
+    c.set_block(pos(-1, 0, 0), SOLID, 3);
+
+    let before = WireState::decode(c.get_block_state(pos(0, 1, 0)).unwrap());
+    assert_eq!(before.west, RedstoneSide::None);
+
+    // Internal state changes use flag 2 only; vanilla still sends shape
+    // updates to neighbors.
+    c.set_block(pos(-1, 1, 0), torch_state(true), 2);
+    let connected = WireState::decode(c.get_block_state(pos(0, 1, 0)).unwrap());
+    assert_eq!(connected.west, RedstoneSide::Side);
+
+    c.set_block(pos(-1, 1, 0), BlockState::AIR, 2);
+    let disconnected = WireState::decode(c.get_block_state(pos(0, 1, 0)).unwrap());
+    assert_eq!(disconnected.west, RedstoneSide::None);
+}
+
+#[test]
+fn wire_breaks_when_support_removed_without_neighbor_flag() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), SOLID, 3);
+    c.set_block(pos(0, 1, 0), DEFAULT_WIRE, 3);
+    c.set_block(pos(0, 0, 0), BlockState::AIR, 2);
+    assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
+}
+
+#[test]
+fn repeater_lock_shape_update_runs_without_neighbor_flag() {
+    let mut c = cluster();
+    for x in 0..=1 {
+        for z in 0..=1 {
+            c.set_block(pos(x, 0, z), SOLID, 3);
+        }
+    }
+    // B is south of A, facing south, so its output feeds A's side input.
+    c.set_block(
+        pos(0, 1, 1),
+        repeater_state(Direction::South, 1, false, false),
+        3,
+    );
+    c.set_block(
+        pos(0, 1, 0),
+        repeater_state(Direction::West, 1, false, false),
+        3,
+    );
+    assert!(!repeater_locked(c.get_block_state(pos(0, 1, 0)).unwrap()));
+
+    // Toggling B's POWERED with flag 2 still shape-updates A's LOCKED state.
+    c.set_block(
+        pos(0, 1, 1),
+        repeater_state(Direction::South, 1, false, true),
+        2,
+    );
+    assert!(repeater_locked(c.get_block_state(pos(0, 1, 0)).unwrap()));
+
+    c.set_block(
+        pos(0, 1, 1),
+        repeater_state(Direction::South, 1, false, false),
+        2,
+    );
+    assert!(!repeater_locked(c.get_block_state(pos(0, 1, 0)).unwrap()));
+}
+
+#[test]
+fn repeater_and_comparator_break_without_neighbor_flag() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), SOLID, 3);
+    c.set_block(pos(0, 0, 1), SOLID, 3);
+    c.set_block(
+        pos(0, 1, 0),
+        repeater_state(Direction::North, 1, false, false),
+        3,
+    );
+    c.set_block(
+        pos(0, 1, 1),
+        comparator_state(Direction::North, ComparatorMode::Compare, false, 0),
+        3,
+    );
+    c.set_block(pos(0, 0, 1), BlockState::AIR, 2);
+    assert_eq!(c.get_block_state(pos(0, 1, 1)), Some(BlockState::AIR));
+    c.set_block(pos(0, 0, 0), BlockState::AIR, 2);
+    assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
+}
+
+#[test]
+fn torch_breaks_when_support_removed_without_neighbor_flag() {
+    let mut c = cluster();
+    c.set_block(pos(0, 0, 0), SOLID, 3);
+    c.set_block(pos(0, 1, 0), torch_state(true), 3);
+    c.set_block(pos(0, 0, 0), BlockState::AIR, 2);
+    assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
+}
+
+#[test]
+fn wall_torch_breaks_when_attachment_removed_without_neighbor_flag() {
+    let mut c = cluster();
+    c.set_block(pos(-1, 1, 0), SOLID, 3);
+    c.set_block(pos(0, 1, 0), wall_torch_state(Direction::East, true), 3);
+    c.set_block(pos(-1, 1, 0), BlockState::AIR, 2);
+    assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
 }

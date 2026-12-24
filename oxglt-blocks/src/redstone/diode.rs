@@ -184,11 +184,20 @@ pub fn should_prioritize<const N: usize>(
     is_diode(front_state) && diode_facing(front_state) != opposite
 }
 
+/// `DiodeBlock#canSurviveOn`: a sturdy top face on the given neighbor.
+pub fn can_survive_on<const N: usize>(
+    cluster: &Cluster<'_, N>,
+    neighbor_pos: BlockPos,
+    neighbor_state: BlockState,
+) -> bool {
+    cluster.is_face_sturdy(neighbor_pos, neighbor_state, Direction::Up)
+}
+
 /// `DiodeBlock#canSurvive`: a sturdy top face below.
 pub fn can_survive<const N: usize>(cluster: &Cluster<'_, N>, pos: BlockPos) -> bool {
     let below = pos.below();
     let state = cluster.get_block_state(below).unwrap_or(BlockState::AIR);
-    cluster.is_face_sturdy(below, state, Direction::Up)
+    can_survive_on(cluster, below, state)
 }
 
 /// `DiodeBlock#checkTickOnNeighbor` (the default used by the repeater).

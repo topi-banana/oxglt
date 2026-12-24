@@ -2,8 +2,8 @@
 
 use oxglt_core::{
     block::{
-        Block, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, PushReaction,
-        SignalArgs,
+        Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
+        PushReaction, SignalArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
@@ -115,6 +115,33 @@ impl<const N: usize> Block<N> for RedstoneTorchBlock {
         let state = *args.state;
         let has_signal = self.has_neighbor_signal(cluster, pos);
         neighbor_changed_torch(cluster, pos, state, torch_lit(state), has_signal);
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        let state = *args.state;
+        if args.direction_to_neighbour == Direction::Down
+            && !args.cluster.is_face_sturdy(
+                args.position.below(),
+                args.cluster
+                    .get_block_state(args.position.below())
+                    .unwrap_or(BlockState::AIR),
+                Direction::Up,
+            )
+        {
+            BlockState::AIR
+        } else {
+            state
+        }
+    }
+
+    fn can_survive(&self, args: CanSurviveArgs<'_, N>) -> bool {
+        let below = args.position.below();
+        let below_state = args
+            .cluster
+            .get_block_state(below)
+            .unwrap_or(BlockState::AIR);
+        args.cluster
+            .is_face_sturdy(below, below_state, Direction::Up)
     }
 
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {

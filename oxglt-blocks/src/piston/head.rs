@@ -2,7 +2,9 @@
 //! fitting extended base (or a matching moving piston) sits behind it, breaks
 //! that base when removed, and forwards neighbor updates to the base.
 
-use oxglt_core::block::{Block, CanSurviveArgs, NeighborChangedArgs, OnRemoveArgs, PushReaction};
+use oxglt_core::block::{
+    Block, CanSurviveArgs, NeighborChangedArgs, OnRemoveArgs, PushReaction, UpdateShapeArgs,
+};
 use oxglt_util::{blockstate::BlockState, pos::BlockPos};
 
 use super::{
@@ -26,47 +28,45 @@ impl PistonHeadBlock {
     fn base_pos(&self, pos: BlockPos, state: BlockState) -> BlockPos {
         pos.relative(head_facing(state).opposite())
     }
-}
 
-impl<const N: usize> Block<N> for PistonHeadBlock {
-    fn can_survive(&self, args: CanSurviveArgs<'_, N>) -> bool {
-        let cluster = args.cluster;
-        let pos = *args.position;
-        let state = *args.state;
+    fn can_survive_at<const N: usize>(
+        &self,
+        cluster: &oxglt_core::cluster::Cluster<'_, N>,
+        pos: BlockPos,
+        state: BlockState,
+    ) -> bool {
         let base_pos = self.base_pos(pos, state);
         let base = cluster.get_block_state(base_pos).unwrap_or(BlockState::AIR);
         self.is_fitting_base(state, base)
             || (is_moving_piston(base) && moving_facing(base) == head_facing(state))
+    }
+}
+
+impl<const N: usize> Block<N> for PistonHeadBlock {
+    fn can_survive(&self, args: CanSurviveArgs<'_, N>) -> bool {
+        self.can_survive_at(args.cluster, *args.position, *args.state)
     }
 
     fn neighbor_changed(&self, args: NeighborChangedArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;
         let state = *args.state;
-        let base_pos = self.base_pos(pos, state);
-
-        // Vanilla breaks the head through `updateShape` when the base side
-        // changes; without a shape system that arrives here as a neighbor
-        // change from the base position.
-        if *args.from_pos == base_pos
-            && !self.can_survive(CanSurviveArgs {
-                cluster,
-                state: &state,
-                position: &pos,
-            })
-        {
-            cluster.remove_block(pos, false);
-            return;
-        }
-
-        if self.can_survive(CanSurviveArgs {
-            cluster,
-            state: &state,
-            position: &pos,
-        }) {
+        if self.can_survive_at(cluster, pos, state) {
             // `PistonHeadBlock#neighborChanged` forwards to the base so power
             // reaching the head reaches the piston.
+            let base_pos = self.base_pos(pos, state);
             cluster.neighbor_changed_at(base_pos, args.source, pos);
+        }
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        let state = *args.state;
+        if args.direction_to_neighbour.opposite() == head_facing(state)
+            && !self.can_survive_at(args.cluster, *args.position, state)
+        {
+            BlockState::AIR
+        } else {
+            state
         }
     }
 

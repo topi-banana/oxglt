@@ -874,3 +874,226 @@ fn set_block_runs_side_effects_and_removes_the_old_entity() {
     assert_eq!(SIDE_EFFECTS.load(Ordering::Relaxed), 1);
     assert!(cluster.get_block_entity(pos).is_none());
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShapeEvent {
+    Shape(BlockPos, Direction, BlockPos),
+    Indirect(BlockPos, BlockState),
+    NeighborChanged(BlockPos, BlockState),
+}
+
+struct ShapeLogBlock {
+    log: Rc<RefCell<Vec<ShapeEvent>>>,
+}
+
+impl<const N: usize> Block<N> for ShapeLogBlock {
+    fn neighbor_changed(&self, args: NeighborChangedArgs<'_, '_, N>) {
+        self.log
+            .borrow_mut()
+            .push(ShapeEvent::NeighborChanged(*args.position, args.source));
+    }
+
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        self.log.borrow_mut().push(ShapeEvent::Shape(
+            *args.position,
+            args.direction_to_neighbour,
+            *args.neighbor_pos,
+        ));
+        *args.state
+    }
+
+    fn update_indirect_neighbour_shapes(&self, args: UpdateIndirectNeighbourShapesArgs<'_, '_, N>) {
+        self.log
+            .borrow_mut()
+            .push(ShapeEvent::Indirect(*args.position, *args.state));
+    }
+}
+
+struct WireLogBlock {
+    log: Rc<RefCell<Vec<ShapeEvent>>>,
+}
+
+impl<const N: usize> Block<N> for WireLogBlock {
+    fn update_shape(&self, args: UpdateShapeArgs<'_, '_, N>) -> BlockState {
+        self.log.borrow_mut().push(ShapeEvent::Shape(
+            *args.position,
+            args.direction_to_neighbour,
+            *args.neighbor_pos,
+        ));
+        *args.state
+    }
+
+    fn is_redstone_wire(&self, _state: BlockState) -> bool {
+        true
+    }
+}
+
+const SHAPE_OLD: BlockState = BlockState::new(10);
+const SHAPE_NEW: BlockState = BlockState::new(11);
+const SHAPE_NEIGHBOR: BlockState = BlockState::new(12);
+const SHAPE_WIRE: BlockState = BlockState::new(13);
+
+fn shape_log_cluster() -> (Cluster<'static, 24>, Rc<RefCell<Vec<ShapeEvent>>>) {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let block: &'static ShapeLogBlock = Box::leak(Box::new(ShapeLogBlock { log: log.clone() }));
+    let wire: &'static WireLogBlock = Box::leak(Box::new(WireLogBlock { log: log.clone() }));
+    let mut palette = Palette::new();
+    palette.register(SHAPE_OLD, block);
+    palette.register(SHAPE_NEW, block);
+    palette.register(SHAPE_NEIGHBOR, block);
+    palette.register(SHAPE_WIRE, wire);
+    (Cluster::new(palette), log)
+}
+
+fn neighbor_positions(center: BlockPos) -> [BlockPos; 6] {
+    [
+        center.relative(Direction::West),
+        center.relative(Direction::East),
+        center.relative(Direction::North),
+        center.relative(Direction::South),
+        center.relative(Direction::Down),
+        center.relative(Direction::Up),
+    ]
+}
+
+fn neighbor_update_positions(center: BlockPos) -> [BlockPos; 6] {
+    [
+        center.relative(Direction::West),
+        center.relative(Direction::East),
+        center.relative(Direction::Down),
+        center.relative(Direction::Up),
+        center.relative(Direction::North),
+        center.relative(Direction::South),
+    ]
+}
+
+fn neighbor_directions(center: BlockPos) -> [(BlockPos, Direction); 6] {
+    [
+        (center.relative(Direction::West), Direction::East),
+        (center.relative(Direction::East), Direction::West),
+        (center.relative(Direction::North), Direction::South),
+        (center.relative(Direction::South), Direction::North),
+        (center.relative(Direction::Down), Direction::Up),
+        (center.relative(Direction::Up), Direction::Down),
+    ]
+}
+
+#[test]
+fn set_block_runs_shape_updates_in_update_shape_order_unless_known_shape() {
+    let (mut cluster, log) = shape_log_cluster();
+    let center = BlockPos::new(0, 5, 0);
+    for pos in neighbor_positions(center) {
+        cluster.set_block_state(pos, SHAPE_NEIGHBOR).unwrap();
+    }
+    cluster.set_block_state(center, SHAPE_OLD).unwrap();
+
+    assert!(cluster.set_block(center, SHAPE_NEW, 2));
+    let events = log.borrow().clone();
+    let expected: Vec<ShapeEvent> = neighbor_directions(center)
+        .into_iter()
+        .map(|(pos, direction)| ShapeEvent::Shape(pos, direction, center))
+        .collect();
+    let shape_events: Vec<ShapeEvent> = events
+        .into_iter()
+        .filter(|event| matches!(event, ShapeEvent::Shape(..)))
+        .collect();
+    assert_eq!(shape_events, expected);
+
+    log.borrow_mut().clear();
+    assert!(cluster.set_block(center, SHAPE_OLD, 2 | UPDATE_KNOWN_SHAPE));
+    assert!(log.borrow().is_empty());
+}
+
+#[test]
+fn set_block_runs_old_indirect_direct_new_indirect_shapes() {
+    let (mut cluster, log) = shape_log_cluster();
+    let center = BlockPos::new(0, 5, 0);
+    for pos in neighbor_positions(center) {
+        cluster.set_block_state(pos, SHAPE_NEIGHBOR).unwrap();
+    }
+    cluster.set_block_state(center, SHAPE_OLD).unwrap();
+
+    assert!(cluster.set_block(center, SHAPE_NEW, 2));
+    let events = log.borrow().clone();
+    assert_eq!(events[0], ShapeEvent::Indirect(center, SHAPE_OLD));
+    let shape_events = &events[1..7];
+    assert_eq!(
+        shape_events,
+        neighbor_directions(center)
+            .into_iter()
+            .map(|(pos, direction)| ShapeEvent::Shape(pos, direction, center))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(events[7], ShapeEvent::Indirect(center, SHAPE_NEW));
+}
+
+#[test]
+fn skip_shape_update_on_wire_flag_skips_only_redstone_wire() {
+    let (mut cluster, log) = shape_log_cluster();
+    let center = BlockPos::new(0, 5, 0);
+    let wire_pos = center.relative(Direction::West);
+    cluster.set_block_state(wire_pos, SHAPE_WIRE).unwrap();
+    for pos in neighbor_positions(center).into_iter().skip(1) {
+        cluster.set_block_state(pos, SHAPE_NEIGHBOR).unwrap();
+    }
+    cluster.set_block_state(center, SHAPE_OLD).unwrap();
+
+    assert!(cluster.set_block(center, SHAPE_NEW, 2 | UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE));
+    let events = log.borrow().clone();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ShapeEvent::Shape(pos, ..) if *pos == wire_pos))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ShapeEvent::Shape(..)))
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn neighbor_updates_use_vanilla_update_order() {
+    let (mut cluster, log) = shape_log_cluster();
+    let center = BlockPos::new(0, 5, 0);
+    for pos in neighbor_positions(center) {
+        cluster.set_block_state(pos, SHAPE_NEIGHBOR).unwrap();
+    }
+    cluster.set_block_state(center, SHAPE_OLD).unwrap();
+
+    // Suppress shape updates so only neighborChanged calls are logged.
+    assert!(cluster.set_block(center, SHAPE_NEW, UPDATE_NEIGHBORS | UPDATE_KNOWN_SHAPE));
+    let events = log.borrow().clone();
+    let expected: Vec<ShapeEvent> = neighbor_update_positions(center)
+        .into_iter()
+        .map(|pos| ShapeEvent::NeighborChanged(pos, SHAPE_OLD))
+        .collect();
+    assert_eq!(events, expected);
+}
+
+#[test]
+fn update_from_neighbour_shapes_folds_directions_in_order() {
+    let (mut cluster, log) = shape_log_cluster();
+    let center = BlockPos::new(0, 5, 0);
+    for pos in neighbor_positions(center) {
+        cluster.set_block_state(pos, SHAPE_NEIGHBOR).unwrap();
+    }
+
+    let state = cluster.update_from_neighbour_shapes(center, SHAPE_OLD);
+    assert_eq!(state, SHAPE_OLD);
+    let events = log.borrow().clone();
+    let expected: Vec<ShapeEvent> = [
+        (Direction::West, center.relative(Direction::West)),
+        (Direction::East, center.relative(Direction::East)),
+        (Direction::North, center.relative(Direction::North)),
+        (Direction::South, center.relative(Direction::South)),
+        (Direction::Down, center.relative(Direction::Down)),
+        (Direction::Up, center.relative(Direction::Up)),
+    ]
+    .into_iter()
+    .map(|(direction, neighbor_pos)| ShapeEvent::Shape(center, direction, neighbor_pos))
+    .collect();
+    assert_eq!(events, expected);
+}
