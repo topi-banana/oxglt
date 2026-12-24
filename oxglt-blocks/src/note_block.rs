@@ -582,4 +582,81 @@ mod tests {
         assert_eq!(get_pitch_from_note(24), 2.0);
         assert_eq!(get_pitch_from_note(6).to_bits(), 0.70710677f32.to_bits());
     }
+
+    #[test]
+    fn piston_moves_block_under_note_block_and_observer_pulses() {
+        use crate::piston::piston_state;
+        let y = 5;
+        let mut c = cluster();
+        c.set_block(pos(0, y, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(1, y, 0),
+            observer::observer_state(Direction::West, false),
+            3,
+        );
+        c.set_block(pos(-1, y - 1, 0), SNARE, 3);
+        c.set_block(
+            pos(-2, y - 1, 0),
+            piston_state(Direction::East, false, false),
+            3,
+        );
+        c.set_block(pos(-2, y, 0), REDSTONE_BLOCK_STATE, 3);
+        assert_eq!(c.pending_block_events(), 1);
+
+        for _ in 0..3 {
+            c.tick();
+        }
+        assert_eq!(
+            note_block_instrument(c.get_block_state(pos(0, y, 0)).unwrap()),
+            NoteBlockInstrument::Snare
+        );
+        assert!(!observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+
+        // The observer starts its 2-tick pulse two ticks after the note block
+        // changes during the piston's block-entity tick.
+        c.tick();
+        assert!(!observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+        c.tick();
+        assert!(observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+    }
+
+    #[test]
+    fn piston_pushes_block_away_from_under_note_block_and_observer_pulses() {
+        use crate::piston::piston_state;
+        let y = 5;
+        let mut c = cluster();
+        c.set_block(pos(0, y - 1, 0), SNARE, 3);
+        c.set_block(pos(0, y, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(
+            pos(1, y, 0),
+            observer::observer_state(Direction::West, false),
+            3,
+        );
+        c.set_block(
+            pos(1, y - 1, 0),
+            piston_state(Direction::West, false, false),
+            3,
+        );
+        c.set_block(pos(2, y - 1, 0), REDSTONE_BLOCK_STATE, 3);
+        assert_eq!(c.pending_block_events(), 1);
+
+        for _ in 0..3 {
+            c.tick();
+        }
+        assert_eq!(
+            note_block_instrument(c.get_block_state(pos(0, y, 0)).unwrap()),
+            NoteBlockInstrument::Harp
+        );
+        // The note block changes when the piston arm replaces the pushed block
+        // on tick 1, so the observer has already pulsed by tick 3.
+        assert!(observer::observer_powered(
+            c.get_block_state(pos(1, y, 0)).unwrap()
+        ));
+    }
 }
