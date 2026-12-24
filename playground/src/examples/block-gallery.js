@@ -42,6 +42,9 @@ world.setBlock(1, 1, 1, "sticky_piston[facing=south]");
 
 // A bricks pillar with a wall torch, a standing torch on stone, and an
 // upward-facing observer.
+world.setBlock(2, 1, -2, "note_block");
+world.setBlock(4, 1, -1, "tnt");
+
 world.setBlock(3, 1, 1, "bricks");
 world.setBlock(3, 2, 1, "bricks");
 world.setBlock(3, 2, 2, "redstone_wall_torch[facing=north]");

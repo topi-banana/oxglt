@@ -87,6 +87,8 @@ returns the canonical form.
 | `redstone_wall_torch` | `facing` (horizontal), `lit=true\|false` |
 | `piston_head` | `facing` (6 directions), `type=normal\|sticky`, `short=true\|false` |
 | `moving_piston` | `facing` (6 directions), `type=normal\|sticky` |
+| `note_block` | `instrument=...` (27 instruments), `powered=true\|false`, `note=0..24` |
+| `tnt` | `unstable=true\|false` |
 
 Examples: `"stone"`, `"sticky_piston[facing=east]"`,
 `"observer[facing=up]"`, `"repeater[facing=west,delay=2]"`,

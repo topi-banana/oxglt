@@ -367,6 +367,15 @@ mod tests {
             .try_set_block(0, 2, 0, "sticky_piston[facing=east]")
             .unwrap();
         world.try_set_block(1, 2, 0, "slime_block").unwrap();
+        world
+            .try_set_block(2, 2, 2, "note_block[instrument=snare,note=7]")
+            .unwrap();
+        assert_eq!(
+            world.get_block(2, 2, 2),
+            "note_block[instrument=harp,powered=false,note=7]"
+        );
+        world.try_set_block(-2, 2, 0, "tnt").unwrap();
+        assert_eq!(world.get_block(-2, 2, 0), "tnt[unstable=false]");
         world.try_set_block(0, 2, -1, "redstone_block").unwrap();
         world.tick(8);
         assert_eq!(world.get_block(2, 2, 0), "slime_block");
