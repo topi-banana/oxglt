@@ -144,6 +144,11 @@ impl<const N: usize> Block<N> for ObserverBlock {
         true
     }
 
+    /// `Blocks.OBSERVER` registers `.instrument(NoteBlockInstrument.BASEDRUM)`.
+    fn instrument(&self, _state: BlockState) -> oxglt_core::block::NoteBlockInstrument {
+        oxglt_core::block::NoteBlockInstrument::Basedrum
+    }
+
     fn get_signal(&self, args: SignalArgs<'_, N>) -> i32 {
         let state = *args.state;
         if observer_powered(state) && observer_facing(state) == args.direction {

@@ -8,6 +8,7 @@
 
 pub mod comparator;
 pub mod diode;
+pub use crate::note_block;
 pub mod observer;
 pub mod redstone_block;
 pub mod repeater;
@@ -28,6 +29,14 @@ pub use repeater::{REPEATER, RepeaterBlock};
 pub use torch::{REDSTONE_TORCH, RedstoneTorchBlock};
 pub use wall_torch::{WALL_REDSTONE_TORCH, WallRedstoneTorchBlock};
 pub use wire::{REDSTONE_WIRE, RedstoneWireBlock};
+
+pub use crate::note_block::{
+    DEFAULT_INSTRUMENT as NOTE_BLOCK_DEFAULT_INSTRUMENT,
+    INSTRUMENT_COUNT as NOTE_BLOCK_INSTRUMENT_COUNT, NOTE_BLOCK, NOTE_BLOCK_BASE, NOTE_BLOCK_COUNT,
+    NOTE_BLOCK_STATE, NOTE_COUNT, NOTE_VOLUME, NoteBlock, NoteBlockInstrument, get_pitch_from_note,
+    is_note_block, note_block_instrument, note_block_note, note_block_powered, note_block_state,
+    note_block_with_instrument, note_block_with_note, note_block_with_powered,
+};
 
 /// `RedstoneSide`, ordinal order `NONE, SIDE, UP` like vanilla.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

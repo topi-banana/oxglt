@@ -549,6 +549,20 @@ impl<'block, const N: usize> Cluster<'block, N> {
         })
     }
 
+    /// `LevelReader#getBlockState(pos).instrument()`: the note block instrument
+    /// declared by the block at `pos` via `Properties#instrument`. Air and
+    /// unregistered states use the default HARP instrument.
+    pub fn instrument_at(&self, pos: BlockPos) -> crate::block::NoteBlockInstrument {
+        let Some(state) = self.get_block_state(pos) else {
+            return crate::block::NoteBlockInstrument::Harp;
+        };
+        self.palette
+            .get(state)
+            .map_or(crate::block::NoteBlockInstrument::Harp, |block| {
+                block.instrument(state)
+            })
+    }
+
     /// `BlockState#isFaceSturdy` for the block at `pos`.
     pub fn is_face_sturdy(&self, pos: BlockPos, state: BlockState, direction: Direction) -> bool {
         self.palette.get(state).is_some_and(|block| {

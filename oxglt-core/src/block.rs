@@ -2,6 +2,192 @@ use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
 use crate::cluster::Cluster;
 
+/// `net.minecraft.world.level.block.state.properties.NoteBlockInstrument`,
+/// in vanilla ordinal order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum NoteBlockInstrument {
+    Harp = 0,
+    Basedrum = 1,
+    Snare = 2,
+    Hat = 3,
+    Bass = 4,
+    Flute = 5,
+    Bell = 6,
+    Guitar = 7,
+    Chime = 8,
+    Xylophone = 9,
+    IronXylophone = 10,
+    CowBell = 11,
+    Didgeridoo = 12,
+    Bit = 13,
+    Banjo = 14,
+    Pling = 15,
+    Trumpet = 16,
+    TrumpetExposed = 17,
+    TrumpetOxidized = 18,
+    TrumpetWeathered = 19,
+    Zombie = 20,
+    Skeleton = 21,
+    Creeper = 22,
+    Dragon = 23,
+    WitherSkeleton = 24,
+    Piglin = 25,
+    CustomHead = 26,
+}
+
+impl NoteBlockInstrument {
+    pub const ALL: [NoteBlockInstrument; 27] = [
+        Self::Harp,
+        Self::Basedrum,
+        Self::Snare,
+        Self::Hat,
+        Self::Bass,
+        Self::Flute,
+        Self::Bell,
+        Self::Guitar,
+        Self::Chime,
+        Self::Xylophone,
+        Self::IronXylophone,
+        Self::CowBell,
+        Self::Didgeridoo,
+        Self::Bit,
+        Self::Banjo,
+        Self::Pling,
+        Self::Trumpet,
+        Self::TrumpetExposed,
+        Self::TrumpetOxidized,
+        Self::TrumpetWeathered,
+        Self::Zombie,
+        Self::Skeleton,
+        Self::Creeper,
+        Self::Dragon,
+        Self::WitherSkeleton,
+        Self::Piglin,
+        Self::CustomHead,
+    ];
+
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::Basedrum,
+            2 => Self::Snare,
+            3 => Self::Hat,
+            4 => Self::Bass,
+            5 => Self::Flute,
+            6 => Self::Bell,
+            7 => Self::Guitar,
+            8 => Self::Chime,
+            9 => Self::Xylophone,
+            10 => Self::IronXylophone,
+            11 => Self::CowBell,
+            12 => Self::Didgeridoo,
+            13 => Self::Bit,
+            14 => Self::Banjo,
+            15 => Self::Pling,
+            16 => Self::Trumpet,
+            17 => Self::TrumpetExposed,
+            18 => Self::TrumpetOxidized,
+            19 => Self::TrumpetWeathered,
+            20 => Self::Zombie,
+            21 => Self::Skeleton,
+            22 => Self::Creeper,
+            23 => Self::Dragon,
+            24 => Self::WitherSkeleton,
+            25 => Self::Piglin,
+            26 => Self::CustomHead,
+            _ => Self::Harp,
+        }
+    }
+
+    /// `NoteBlockInstrument#isTunable`: base-block instruments follow NOTE.
+    pub const fn is_tunable(self) -> bool {
+        (self as u8) <= (Self::TrumpetWeathered as u8)
+    }
+
+    /// `NoteBlockInstrument#hasCustomSound`: custom heads resolve a sound id
+    /// from the skull block entity above the note block.
+    pub const fn has_custom_sound(self) -> bool {
+        matches!(self, Self::CustomHead)
+    }
+
+    /// `NoteBlockInstrument#worksAboveNoteBlock`: mob heads and custom heads
+    /// override the note block's instrument from above.
+    pub const fn works_above_note_block(self) -> bool {
+        !self.is_tunable()
+    }
+
+    /// Parses a `NoteBlockInstrument#getSerializedName` value.
+    pub fn from_serialized_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "harp" => Self::Harp,
+            "basedrum" => Self::Basedrum,
+            "snare" => Self::Snare,
+            "hat" => Self::Hat,
+            "bass" => Self::Bass,
+            "flute" => Self::Flute,
+            "bell" => Self::Bell,
+            "guitar" => Self::Guitar,
+            "chime" => Self::Chime,
+            "xylophone" => Self::Xylophone,
+            "iron_xylophone" => Self::IronXylophone,
+            "cow_bell" => Self::CowBell,
+            "didgeridoo" => Self::Didgeridoo,
+            "bit" => Self::Bit,
+            "banjo" => Self::Banjo,
+            "pling" => Self::Pling,
+            "trumpet" => Self::Trumpet,
+            "trumpet_exposed" => Self::TrumpetExposed,
+            "trumpet_oxidized" => Self::TrumpetOxidized,
+            "trumpet_weathered" => Self::TrumpetWeathered,
+            "zombie" => Self::Zombie,
+            "skeleton" => Self::Skeleton,
+            "creeper" => Self::Creeper,
+            "dragon" => Self::Dragon,
+            "wither_skeleton" => Self::WitherSkeleton,
+            "piglin" => Self::Piglin,
+            "custom_head" => Self::CustomHead,
+            _ => return None,
+        })
+    }
+
+    /// `NoteBlockInstrument#getSerializedName`.
+    pub const fn serialized_name(self) -> &'static str {
+        match self {
+            Self::Harp => "harp",
+            Self::Basedrum => "basedrum",
+            Self::Snare => "snare",
+            Self::Hat => "hat",
+            Self::Bass => "bass",
+            Self::Flute => "flute",
+            Self::Bell => "bell",
+            Self::Guitar => "guitar",
+            Self::Chime => "chime",
+            Self::Xylophone => "xylophone",
+            Self::IronXylophone => "iron_xylophone",
+            Self::CowBell => "cow_bell",
+            Self::Didgeridoo => "didgeridoo",
+            Self::Bit => "bit",
+            Self::Banjo => "banjo",
+            Self::Pling => "pling",
+            Self::Trumpet => "trumpet",
+            Self::TrumpetExposed => "trumpet_exposed",
+            Self::TrumpetOxidized => "trumpet_oxidized",
+            Self::TrumpetWeathered => "trumpet_weathered",
+            Self::Zombie => "zombie",
+            Self::Skeleton => "skeleton",
+            Self::Creeper => "creeper",
+            Self::Dragon => "dragon",
+            Self::WitherSkeleton => "wither_skeleton",
+            Self::Piglin => "piglin",
+            Self::CustomHead => "custom_head",
+        }
+    }
+}
+
 /// `Block.UPDATE_*` flags (26.3), passed to [`Cluster::set_block`].
 pub const UPDATE_NEIGHBORS: u32 = 1;
 pub const UPDATE_CLIENTS: u32 = 2;
@@ -102,6 +288,12 @@ pub trait Block<const N: usize> {
     /// block entity. Pistons cannot push such blocks.
     fn has_block_entity(&self, _state: BlockState) -> bool {
         false
+    }
+
+    /// `BlockBehaviour.BlockStateBase#instrument`: the note block instrument
+    /// associated with this block's states (`Properties#instrument`).
+    fn instrument(&self, _state: BlockState) -> NoteBlockInstrument {
+        NoteBlockInstrument::Harp
     }
 
     /// `BlockBehaviour#triggerEvent`: a block event queued through
