@@ -284,6 +284,20 @@ pub trait Block<const N: usize> {
         PushReaction::Normal
     }
 
+    /// `BlockBehaviour.Properties#explosionResistance`, used by explosions.
+    /// The engine has no full block-properties table yet, so blocks default to
+    /// the vanilla zero resistance of the properties builder.
+    fn explosion_resistance(&self, _state: BlockState) -> f32 {
+        0.0
+    }
+
+    /// `BlockBehaviour#dropFromExplosion`: whether an explosion drops this
+    /// block's loot. TNT overrides this to `false`; item drops are not
+    /// simulated yet, but the hook lets explosion handlers query it.
+    fn drop_from_explosion(&self, _state: BlockState) -> bool {
+        true
+    }
+
     /// `BlockBehaviour#hasBlockEntity`: whether states of this block own a
     /// block entity. Pistons cannot push such blocks.
     fn has_block_entity(&self, _state: BlockState) -> bool {
