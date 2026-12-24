@@ -331,14 +331,29 @@ impl<const N: usize> Block<N> for TntBlock {
         if is_tnt(*args.old_state) {
             return;
         }
-        if cluster.has_neighbor_signal(pos) && prime(cluster, pos) {
-            cluster.remove_block(pos, false);
+        if cluster.has_neighbor_signal(pos) {
+            if args.moved_by_piston {
+                // TNT duper: a TNT block moved into a powered position is
+                // primed, but the moving piston entity still leaves the TNT
+                // block behind. Do not remove it when the priming happens
+                // during a piston move.
+                if primed_tnt_at(cluster, pos).is_none() {
+                    prime(cluster, pos);
+                }
+            } else if prime(cluster, pos) {
+                cluster.remove_block(pos, false);
+            }
         }
     }
 
     fn neighbor_changed(&self, args: NeighborChangedArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;
+        // A duper-primed TNT block is deliberately left in place while its
+        // primed entity is alive; later block updates must not remove it.
+        if primed_tnt_at(cluster, pos).is_some() {
+            return;
+        }
         if cluster.has_neighbor_signal(pos) && prime(cluster, pos) {
             cluster.remove_block(pos, false);
         }
@@ -501,8 +516,13 @@ pub type TntEntity = PrimedTnt;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::redstone::REDSTONE_BLOCK_STATE;
+    use crate::{
+        note_block::NOTE_BLOCK_DEFAULT_STATE,
+        piston::piston_state,
+        redstone::{REDSTONE_BLOCK_STATE, RedstoneSide, observer::observer_state, wire::WireState},
+    };
     use oxglt_core::palette::Palette;
+    use oxglt_util::direction::Direction;
 
     struct Solid;
     impl<const N: usize> Block<N> for Solid {
@@ -616,6 +636,49 @@ mod tests {
         if let Some(tnt) = primed_tnt_at(&c, pos(2, 1, 0)) {
             assert!((10..=29).contains(&tnt.get_fuse()));
         }
+    }
+
+    #[test]
+    fn tnt_duper_leaves_tnt_block_while_spawning_entity() {
+        let y = 5;
+        let mut c = cluster();
+        // Layout from the TNT duper test case.
+        c.set_block(pos(0, y, 0), TNT_DEFAULT_STATE, 3);
+        c.set_block(pos(1, y, 0), observer_state(Direction::North, false), 3);
+        c.set_block(pos(2, y, 0), piston_state(Direction::West, false, true), 3);
+        c.set_block(
+            pos(-2, y, 0),
+            piston_state(Direction::East, false, false),
+            3,
+        );
+        c.set_block(pos(0, y + 1, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(pos(-1, y + 1, 0), observer_state(Direction::East, false), 3);
+        c.set_block(pos(0, y - 1, 1), SOLID, 3);
+        c.set_block(pos(1, y, 1), REDSTONE_BLOCK_STATE, 3);
+        c.set_block(
+            pos(0, y, 1),
+            WireState {
+                power: 0,
+                north: RedstoneSide::None,
+                east: RedstoneSide::None,
+                south: RedstoneSide::None,
+                west: RedstoneSide::None,
+            }
+            .encode(),
+            3,
+        );
+        c.set_block(pos(-1, y, 1), NOTE_BLOCK_DEFAULT_STATE, 3);
+        // The sticky piston needs an activation pulse; power it from its
+        // south side and step the piston move.
+        c.set_block(pos(2, y, 1), REDSTONE_BLOCK_STATE, 3);
+        for _ in 0..3 {
+            c.tick();
+        }
+        // The BUD note block next to the pushed TNT primes it as it lands,
+        // but the TNT block is left behind while the entity is spawned.
+        assert_eq!(c.get_block_state(pos(-1, y, 0)), Some(TNT_DEFAULT_STATE));
+        let primed = primed_tnt_at(&c, pos(-1, y, 0)).expect("primed TNT entity");
+        assert_eq!(primed.get_fuse(), DEFAULT_FUSE);
     }
 
     #[test]
