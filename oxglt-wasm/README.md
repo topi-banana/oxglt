@@ -78,6 +78,8 @@ returns the canonical form.
 | Block | Properties |
 | --- | --- |
 | `air`, `stone`, `oak_planks`, `bricks`, `slime_block`, `honey_block`, `redstone_block` | — |
+| `note_block` | `instrument` (e.g. `harp`, `basedrum`, `cow_bell`), `note=0..24`, `powered=true\|false` |
+| `tnt` | `unstable=true\|false` |
 | `piston`, `sticky_piston` | `facing=down\|up\|north\|south\|west\|east`, `extended=true\|false` |
 | `observer` | `facing` (6 directions), `powered=true\|false` |
 | `repeater` | `facing` (horizontal), `delay=1..4`, `locked`, `powered` |

@@ -553,6 +553,76 @@ pub fn fallback_texture(resloc: &str) -> crate::pack::TextureImage {
             }
             img
         }
+        "note_block" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [112, 82, 54], 83);
+            for i in 0..16 {
+                set16(&mut img, i, 0, [66, 46, 28, 255]);
+                set16(&mut img, i, 15, [66, 46, 28, 255]);
+                set16(&mut img, 0, i, [66, 46, 28, 255]);
+                set16(&mut img, 15, i, [66, 46, 28, 255]);
+            }
+            for y in [4u32, 8, 12] {
+                for x in 2..14 {
+                    set16(&mut img, x, y, [82, 58, 36, 255]);
+                }
+            }
+            for x in [4u32, 8, 12] {
+                for y in 2..14 {
+                    set16(&mut img, x, y, [82, 58, 36, 255]);
+                }
+            }
+            set16_rect(&mut img, 5, 5, 11, 11, [132, 98, 64, 255]);
+            set16_rect(&mut img, 7, 7, 9, 9, [66, 46, 28, 255]);
+            img
+        }
+        "tnt_side" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [190, 52, 40], 89);
+            set16_rect(&mut img, 0, 0, 16, 2, [118, 30, 24, 255]);
+            set16_rect(&mut img, 0, 14, 16, 16, [118, 30, 24, 255]);
+            set16_rect(&mut img, 0, 5, 16, 11, [232, 226, 214, 255]);
+            let ink = [38, 34, 32, 255];
+            for x in 2..=4 {
+                set16(&mut img, x, 6, ink);
+            }
+            for y in 7..=9 {
+                set16(&mut img, 3, y, ink);
+            }
+            for y in 6..=9 {
+                set16(&mut img, 6, y, ink);
+                set16(&mut img, 9, y, ink);
+            }
+            set16(&mut img, 7, 7, ink);
+            set16(&mut img, 8, 8, ink);
+            for x in 11..=13 {
+                set16(&mut img, x, 6, ink);
+            }
+            for y in 7..=9 {
+                set16(&mut img, 12, y, ink);
+            }
+            img
+        }
+        "tnt_top" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [182, 48, 38], 97);
+            set16_rect(&mut img, 2, 2, 14, 14, [118, 30, 24, 255]);
+            set16_rect(&mut img, 3, 3, 13, 13, [214, 202, 184, 255]);
+            set16_rect(&mut img, 6, 6, 10, 10, [92, 64, 44, 255]);
+            set16_rect(&mut img, 7, 4, 9, 7, [44, 38, 34, 255]);
+            img
+        }
+        "tnt_bottom" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [168, 44, 34], 101);
+            for i in 0..16 {
+                set16(&mut img, i, 0, [112, 28, 22, 255]);
+                set16(&mut img, i, 15, [112, 28, 22, 255]);
+                set16(&mut img, 0, i, [112, 28, 22, 255]);
+                set16(&mut img, 15, i, [112, 28, 22, 255]);
+            }
+            img
+        }
         _ => missing_texture(),
     }
 }

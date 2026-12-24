@@ -3,6 +3,7 @@ import flyingMachine from './examples/flying-machine.js?raw';
 import minimal from './examples/minimal.js?raw';
 import redstoneLine from './examples/redstone-line.js?raw';
 import slimePusher from './examples/slime-pusher.js?raw';
+import tntDuper from './examples/tnt-duper.js?raw';
 
 export interface Example {
   id: string;
@@ -29,6 +30,12 @@ export const examples: Example[] = [
     title: 'Redstone circuit',
     description: 'Wire, repeater, comparator and piston reacting to a redstone block.',
     code: redstoneLine,
+  },
+  {
+    id: 'tnt-duper',
+    title: 'TNT duper',
+    description: 'Sticky piston, note block and observers priming TNT while keeping the block.',
+    code: tntDuper,
   },
   {
     id: 'block-gallery',

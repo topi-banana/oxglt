@@ -13,11 +13,6 @@ use alloc::{
     vec::Vec,
 };
 
-use oxglt_blocks::piston::{
-    HONEY, PistonType, SLIME, head_facing, head_short, head_type, is_moving_piston, is_piston_base,
-    is_piston_head, is_sticky_piston, moving_facing, moving_type, piston_extended, piston_facing,
-    piston_state,
-};
 use oxglt_blocks::redstone::{
     RedstoneSide,
     comparator::{
@@ -32,6 +27,16 @@ use oxglt_blocks::redstone::{
     torch::{is_torch, torch_lit, torch_state},
     wall_torch::{is_wall_torch, wall_torch_facing, wall_torch_lit, wall_torch_state},
     wire::{WireState, is_wire},
+};
+use oxglt_blocks::{
+    NOTE_COUNT, NoteBlockInstrument, is_note_block, is_tnt, note_block_instrument, note_block_note,
+    note_block_powered, note_block_state,
+    piston::{
+        HONEY, PistonType, SLIME, head_facing, head_short, head_type, is_moving_piston,
+        is_piston_base, is_piston_head, is_sticky_piston, moving_facing, moving_type,
+        piston_extended, piston_facing, piston_state,
+    },
+    tnt::{tnt_state, tnt_unstable},
 };
 use oxglt_util::{blockstate::BlockState, direction::Direction};
 use serde_json::Value;
@@ -97,7 +102,7 @@ pub struct StateModel {
 
 // -- Blockstate files -------------------------------------------------------
 
-const BLOCKSTATE_IDS: [&str; 15] = [
+const BLOCKSTATE_IDS: [&str; 17] = [
     "stone",
     "oak_planks",
     "bricks",
@@ -113,6 +118,8 @@ const BLOCKSTATE_IDS: [&str; 15] = [
     "moving_piston",
     "slime_block",
     "honey_block",
+    "note_block",
+    "tnt",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -532,6 +539,25 @@ fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(Strin
     if state == HONEY {
         return Some(("honey_block", Vec::new()));
     }
+    if is_note_block(state) {
+        return Some((
+            "note_block",
+            vec![
+                (
+                    "instrument".to_string(),
+                    note_block_instrument(state).serialized_name().to_string(),
+                ),
+                ("note".to_string(), note_block_note(state).to_string()),
+                ("powered".to_string(), note_block_powered(state).to_string()),
+            ],
+        ));
+    }
+    if is_tnt(state) {
+        return Some((
+            "tnt",
+            vec![("unstable".to_string(), tnt_unstable(state).to_string())],
+        ));
+    }
     None
 }
 
@@ -559,6 +585,13 @@ pub fn renderable_states() -> Vec<BlockState> {
             }
         }
     }
+    for instrument in NoteBlockInstrument::ALL {
+        for powered in [false, true] {
+            for note in 0..NOTE_COUNT as u8 {
+                states.push(note_block_state(instrument, powered, note));
+            }
+        }
+    }
     for facing in Direction::ALL {
         for powered in [false, true] {
             states.push(observer_state(facing, powered));
@@ -577,6 +610,8 @@ pub fn renderable_states() -> Vec<BlockState> {
     }
     states.push(SLIME);
     states.push(HONEY);
+    states.push(tnt_state(false));
+    states.push(tnt_state(true));
     states
 }
 
@@ -789,6 +824,25 @@ fn cube_all_elements() -> Vec<RawElement> {
     let mut faces = Vec::new();
     for dir in Direction::ALL {
         faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], "#all", Some(dir))));
+    }
+    vec![RawElement {
+        from: [0.0, 0.0, 0.0],
+        to: [16.0, 16.0, 16.0],
+        rotation: None,
+        shade: true,
+        faces,
+    }]
+}
+
+fn cube_bottom_top_elements() -> Vec<RawElement> {
+    let mut faces = Vec::new();
+    for dir in Direction::ALL {
+        let texture = match dir {
+            Direction::Down => "#bottom",
+            Direction::Up => "#top",
+            _ => "#side",
+        };
+        faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, Some(dir))));
     }
     vec![RawElement {
         from: [0.0, 0.0, 0.0],
@@ -1507,9 +1561,29 @@ fn builtin_raw_model(name: &str) -> Option<RawModel> {
             textures: BTreeMap::new(),
             elements: Some(cube_all_elements()),
         }),
+        "block/cube_bottom_top" => Some(RawModel {
+            parent: None,
+            textures: BTreeMap::new(),
+            elements: Some(cube_bottom_top_elements()),
+        }),
         "block/stone" => Some(cube_all_model("minecraft:block/stone")),
         "block/oak_planks" => Some(cube_all_model("minecraft:block/oak_planks")),
         "block/bricks" => Some(cube_all_model("minecraft:block/bricks")),
+        "block/note_block" => Some(cube_all_model("minecraft:block/note_block")),
+        "block/tnt" => {
+            let mut textures = BTreeMap::new();
+            textures.insert("top".to_string(), "minecraft:block/tnt_top".to_string());
+            textures.insert(
+                "bottom".to_string(),
+                "minecraft:block/tnt_bottom".to_string(),
+            );
+            textures.insert("side".to_string(), "minecraft:block/tnt_side".to_string());
+            Some(RawModel {
+                parent: Some("block/cube_bottom_top".to_string()),
+                textures,
+                elements: None,
+            })
+        }
         "block/observer" => Some(observer_model(false)),
         "block/observer_on" => Some(observer_model(true)),
         "block/template_torch" => Some(template_torch()),
@@ -1769,6 +1843,8 @@ pub fn required_model_names() -> Vec<String> {
         "block/moving_piston".to_string(),
         "block/slime_block".to_string(),
         "block/honey_block".to_string(),
+        "block/note_block".to_string(),
+        "block/tnt".to_string(),
     ];
     for delay in 1..=4 {
         names.push(format!("block/repeater_{delay}tick"));
@@ -1797,7 +1873,9 @@ pub(crate) fn is_known_state(state: BlockState) -> bool {
             || is_piston_head(state)
             || is_moving_piston(state)
             || state == SLIME
-            || state == HONEY)
+            || state == HONEY
+            || is_note_block(state)
+            || is_tnt(state))
 }
 
 /// Model name and block-state rotation for a block state. Returns `None` for
@@ -1929,6 +2007,18 @@ pub fn state_model(state: BlockState) -> Option<StateModel> {
     if state == HONEY {
         return Some(StateModel {
             model: "block/honey_block".to_string(),
+            rotation: ModelRotation::NONE,
+        });
+    }
+    if is_note_block(state) {
+        return Some(StateModel {
+            model: "block/note_block".to_string(),
+            rotation: ModelRotation::NONE,
+        });
+    }
+    if is_tnt(state) {
+        return Some(StateModel {
+            model: "block/tnt".to_string(),
             rotation: ModelRotation::NONE,
         });
     }

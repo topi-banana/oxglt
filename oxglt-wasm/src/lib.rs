@@ -377,6 +377,18 @@ mod tests {
     }
 
     #[test]
+    fn world_accepts_note_block_and_tnt() {
+        let mut world = World::new();
+        world.try_set_block(0, 0, 0, "note_block").unwrap();
+        assert_eq!(
+            world.get_block(0, 0, 0),
+            "note_block[instrument=harp,note=0,powered=false]"
+        );
+        world.try_set_block(1, 0, 0, "tnt").unwrap();
+        assert_eq!(world.get_block(1, 0, 0), "tnt[unstable=false]");
+    }
+
+    #[test]
     fn render_smoke() {
         let mut world = World::new();
         world.try_fill(-1, 0, -1, 1, 0, 1, "stone").unwrap();

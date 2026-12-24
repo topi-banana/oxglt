@@ -8,6 +8,8 @@
 use std::{collections::BTreeMap, fmt::Write as _};
 
 use oxglt_blocks::{
+    NoteBlockInstrument, is_note_block, is_tnt, note_block_instrument, note_block_note,
+    note_block_powered, note_block_state,
     piston::{
         HONEY, PistonType, SLIME, head_facing, head_short, head_state, head_type, is_moving_piston,
         is_piston_base, is_piston_head, is_sticky_piston, moving_facing, moving_state, moving_type,
@@ -28,6 +30,7 @@ use oxglt_blocks::{
         wall_torch::{is_wall_torch, wall_torch_facing, wall_torch_lit, wall_torch_state},
         wire::{WireState, is_wire},
     },
+    tnt::{tnt_state, tnt_unstable},
 };
 use oxglt_render::blocks::{BRICKS, OAK_PLANKS, STONE};
 use oxglt_util::{blockstate::BlockState, direction::Direction};
@@ -179,9 +182,21 @@ pub(crate) fn parse_block_state(input: &str) -> Result<BlockState, String> {
             finish(name, props)?;
             moving_state(facing, ty)
         }
+        "note_block" => {
+            let instrument = take_instrument(&mut props, name)?;
+            let note = take_u8(&mut props, name, "note", 0, 0, 24)?;
+            let powered = take_bool(&mut props, name, "powered", false)?;
+            finish(name, props)?;
+            note_block_state(instrument, powered, note)
+        }
+        "tnt" => {
+            let unstable = take_bool(&mut props, name, "unstable", false)?;
+            finish(name, props)?;
+            tnt_state(unstable)
+        }
         other => {
             return Err(format!(
-                "unknown block '{other}' (expected stone, oak_planks, bricks, slime_block, honey_block, redstone_block, redstone_wire, redstone_torch, redstone_wall_torch, repeater, comparator, observer, piston, sticky_piston, piston_head, moving_piston or air)"
+                "unknown block '{other}' (expected stone, oak_planks, bricks, slime_block, honey_block, redstone_block, redstone_wire, redstone_torch, redstone_wall_torch, repeater, comparator, observer, piston, sticky_piston, piston_head, moving_piston, note_block, tnt or air)"
             ));
         }
     };
@@ -339,6 +354,17 @@ const fn side_name(side: RedstoneSide) -> &'static str {
     }
 }
 
+fn take_instrument(props: &mut Props, name: &str) -> Result<NoteBlockInstrument, String> {
+    match props.remove("instrument") {
+        None => Ok(NoteBlockInstrument::Harp),
+        Some(value) => NoteBlockInstrument::from_serialized_name(&value).ok_or_else(|| {
+            format!(
+                "invalid value '{value}' for 'instrument' on '{name}': expected one of harp, basedrum, snare, hat, bass, flute, bell, guitar, chime, xylophone, iron_xylophone, cow_bell, didgeridoo, bit, banjo, pling, trumpet, trumpet_exposed, trumpet_oxidized, trumpet_weathered, zombie, skeleton, creeper, dragon, wither_skeleton, piglin or custom_head"
+            )
+        }),
+    }
+}
+
 fn take_piston_type(props: &mut Props, name: &str) -> Result<PistonType, String> {
     match props.remove("type") {
         None => Ok(PistonType::Default),
@@ -477,6 +503,20 @@ pub(crate) fn format_block_state(state: BlockState) -> String {
         );
         return out;
     }
+    if is_note_block(state) {
+        let _ = write!(
+            out,
+            "note_block[instrument={},note={},powered={}]",
+            note_block_instrument(state).serialized_name(),
+            note_block_note(state),
+            note_block_powered(state)
+        );
+        return out;
+    }
+    if is_tnt(state) {
+        let _ = write!(out, "tnt[unstable={}]", tnt_unstable(state));
+        return out;
+    }
     let _ = write!(out, "unknown#{}", state.raw());
     out
 }
@@ -505,6 +545,10 @@ mod tests {
             "redstone_wall_torch[facing=east,lit=true]",
             "piston_head[facing=north,type=sticky,short=true]",
             "moving_piston[facing=west,type=normal]",
+            "note_block",
+            "note_block[instrument=cow_bell,note=12,powered=true]",
+            "tnt",
+            "tnt[unstable=true]",
         ];
         for sample in samples {
             let parsed = parse_block_state(sample).unwrap_or_else(|e| panic!("{sample}: {e}"));
@@ -534,6 +578,13 @@ mod tests {
         );
         let torch = parse_block_state("redstone_torch").unwrap();
         assert_eq!(format_block_state(torch), "redstone_torch[lit=true]");
+        let note_block = parse_block_state("note_block").unwrap();
+        assert_eq!(
+            format_block_state(note_block),
+            "note_block[instrument=harp,note=0,powered=false]"
+        );
+        let tnt = parse_block_state("tnt").unwrap();
+        assert_eq!(format_block_state(tnt), "tnt[unstable=false]");
     }
 
     #[test]
@@ -550,6 +601,9 @@ mod tests {
             "stone[]extra",
             "piston[facing=up,facing=down]",
             "observer[face=up]",
+            "note_block[note=25]",
+            "note_block[instrument=kazoo]",
+            "tnt[unstable=maybe]",
         ] {
             assert!(parse_block_state(bad).is_err(), "should reject {bad:?}");
         }

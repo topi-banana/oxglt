@@ -738,6 +738,12 @@ return renderer.render(world, {
                   <code>air</code>
                 </li>
                 <li>
+                  <code>note_block</code>: <code>instrument</code> (e.g. <code>harp</code>,
+                  <code>basedrum</code>, <code>cow_bell</code>), <code>note=0..24</code>,
+                  <code>powered</code>
+                </li>
+                <li><code>tnt</code>: <code>unstable</code></li>
+                <li>
                   <code>piston</code>, <code>sticky_piston</code>: <code>facing</code> (6 dirs),
                   <code>extended</code>
                 </li>

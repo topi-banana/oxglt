@@ -49,6 +49,10 @@ world.setBlock(4, 1, 1, "stone");
 world.setBlock(4, 2, 1, "redstone_torch");
 world.setBlock(5, 1, 1, "observer[facing=up]");
 
+// Note block and TNT columns.
+world.setBlock(0, 1, 2, "note_block");
+world.setBlock(1, 1, 2, "tnt");
+
 // Let the wire, repeater and comparator settle.
 world.tick(4);
 console.log("repeater:", world.getBlock(-3, 1, 1));

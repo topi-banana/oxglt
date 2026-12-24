@@ -5,8 +5,11 @@
 //! `oxglt-blocks` and also reserves ids 2000..=2002 for the three solid cube
 //! variants used by the CLI and GUI demo (`stone`, `oak_planks`, `bricks`).
 
-use oxglt_blocks::piston::{HONEY, SLIME, is_piston_base, is_piston_head};
 use oxglt_blocks::redstone::observer::is_observer;
+use oxglt_blocks::{
+    is_note_block, is_tnt,
+    piston::{HONEY, SLIME, is_piston_base, is_piston_head},
+};
 use oxglt_util::blockstate::BlockState;
 
 pub const STONE: BlockState = BlockState::new(2000);
@@ -29,7 +32,11 @@ pub const fn solid_model_name(state: BlockState) -> &'static str {
 
 /// Whether a state is a full opaque cube that hides adjacent block faces.
 pub fn is_opaque_cube(state: BlockState) -> bool {
-    is_solid_state(state) || is_observer(state) || is_piston_base(state)
+    is_solid_state(state)
+        || is_observer(state)
+        || is_piston_base(state)
+        || is_note_block(state)
+        || is_tnt(state)
 }
 
 /// Whether a full-cube block has translucent/semi-transparent rendering.
