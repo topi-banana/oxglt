@@ -157,16 +157,14 @@ pub fn update_neighbors_in_front<const N: usize>(
     cluster.update_neighbors_at_except_from_facing(front, state, facing);
 }
 
-/// Propagates a POWERED change. Vanilla writes with flag 2 and reaches neighbors
-/// through shape updates; without a shape system we notify the six neighbors and
-/// the output block's neighbors explicitly, like the wire does for POWER.
+/// Propagates a POWERED change through `updateNeighborsInFront`, matching the
+/// vanilla call made after `setBlock(pos, state, 2)` by diodes and observers.
 pub fn notify_powered_change<const N: usize>(
     cluster: &mut Cluster<'_, N>,
     pos: BlockPos,
     state: BlockState,
     facing: Direction,
 ) {
-    cluster.update_neighbors_at(pos, state);
     update_neighbors_in_front(cluster, pos, state, facing);
 }
 

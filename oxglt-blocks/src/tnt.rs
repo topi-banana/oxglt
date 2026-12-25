@@ -460,11 +460,18 @@ impl<const N: usize> BlockEntity<N> for PrimedTnt {
         true
     }
 
+    /// `PrimedTnt` is a regular entity in vanilla, not a block entity. It uses
+    /// the cluster's ticking list because there is no entity registry, but it
+    /// must coexist with a block entity (e.g. a moving piston) at the same
+    /// position.
+    fn is_block_entity(&self) -> bool {
+        false
+    }
+
     fn tick(&mut self, args: BlockEntityTickArgs<'_, '_, N>) {
         let fuse = self.fuse - 1;
         self.fuse = fuse;
         if fuse <= 0 {
-            args.cluster.remove_block_entity(self.pos);
             self.removed = true;
             explode_at(args.cluster, self.pos, self.explosion_power);
         }
@@ -474,11 +481,7 @@ impl<const N: usize> BlockEntity<N> for PrimedTnt {
 /// Reads the primed TNT entity at `pos`, like
 /// `level.getEntity(...) instanceof PrimedTnt`.
 pub fn primed_tnt_at<const N: usize>(cluster: &Cluster<'_, N>, pos: BlockPos) -> Option<PrimedTnt> {
-    cluster
-        .get_block_entity(pos)?
-        .as_any()
-        .downcast_ref::<PrimedTnt>()
-        .copied()
+    cluster.find_entity_at::<PrimedTnt>(pos).copied()
 }
 
 pub fn entity_at<const N: usize>(cluster: &Cluster<'_, N>, pos: BlockPos) -> Option<PrimedTnt> {
@@ -630,5 +633,61 @@ mod tests {
         c.set_block(pos(0, 0, 0), state, 3);
         player_will_destroy(&mut c, pos(0, 0, 0), state, true);
         assert_eq!(c.block_entity_count(), 0);
+    }
+
+    #[test]
+    fn tnt_duper_primes_entity_and_restores_blocks() {
+        use crate::{
+            note_block::NOTE_BLOCK_DEFAULT_STATE,
+            piston::piston_state,
+            redstone::{RedstoneSide, observer::observer_state, wire::WireState},
+        };
+        use oxglt_util::direction::Direction;
+        let y = 2;
+        let mut c = cluster();
+        // Exact TNT duper layout: sticky piston pushes the TNT and observer
+        // west, the observer pulse fires the normal piston to push them back,
+        // and the note block/wire prime the moving TNT on the way.
+        c.set_block(pos(0, y, 0), TNT_DEFAULT_STATE, 3);
+        c.set_block(pos(1, y, 0), observer_state(Direction::North, false), 3);
+        c.set_block(pos(2, y, 0), piston_state(Direction::West, false, true), 3);
+        c.set_block(
+            pos(-2, y, 0),
+            piston_state(Direction::East, false, false),
+            3,
+        );
+        c.set_block(pos(0, y + 1, 0), NOTE_BLOCK_DEFAULT_STATE, 3);
+        c.set_block(pos(-1, y + 1, 0), observer_state(Direction::East, false), 3);
+        c.set_block(pos(0, y - 1, 1), SOLID, 3);
+        c.set_block(pos(1, y, 1), REDSTONE_BLOCK_STATE, 3);
+        c.set_block(
+            pos(0, y, 1),
+            WireState {
+                power: 0,
+                north: RedstoneSide::None,
+                east: RedstoneSide::None,
+                south: RedstoneSide::None,
+                west: RedstoneSide::None,
+            }
+            .encode(),
+            3,
+        );
+        c.set_block(pos(-1, y, 1), NOTE_BLOCK_DEFAULT_STATE, 3);
+
+        // Activation pulse for the sticky piston.
+        c.set_block(pos(2, y, 1), REDSTONE_BLOCK_STATE, 3);
+        c.tick();
+        c.set_block(pos(2, y, 1), BlockState::AIR, 3);
+        for _ in 0..12 {
+            c.tick();
+        }
+
+        assert_eq!(c.get_block_state(pos(-1, y, 0)), Some(BlockState::AIR));
+        assert_eq!(c.get_block_state(pos(0, y, 0)), Some(TNT_DEFAULT_STATE));
+        assert_eq!(
+            c.get_block_state(pos(1, y, 0)),
+            Some(observer_state(Direction::North, false))
+        );
+        assert!(primed_tnt_at(&c, pos(-1, y, 0)).is_some());
     }
 }

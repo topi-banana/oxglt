@@ -95,6 +95,37 @@ fn is_cross(state: BlockState) -> bool {
         && wire.west.is_connected()
 }
 
+/// `isDot`: no horizontal side is connected.
+fn is_dot(state: BlockState) -> bool {
+    let wire = WireState::decode(state);
+    !wire.north.is_connected()
+        && !wire.east.is_connected()
+        && !wire.south.is_connected()
+        && !wire.west.is_connected()
+}
+
+/// `defaultBlockState().setValue(POWER, power)`: all sides NONE.
+const fn default_wire_state(power: u8) -> WireState {
+    WireState {
+        power,
+        north: RedstoneSide::None,
+        east: RedstoneSide::None,
+        south: RedstoneSide::None,
+        west: RedstoneSide::None,
+    }
+}
+
+/// `crossState.setValue(POWER, power)`: all sides SIDE.
+const fn cross_wire_state(power: u8) -> WireState {
+    WireState {
+        power,
+        north: RedstoneSide::Side,
+        east: RedstoneSide::Side,
+        south: RedstoneSide::Side,
+        west: RedstoneSide::Side,
+    }
+}
+
 /// `getWireSignal`: the POWER of a wire state, or 0 for anything else.
 const fn wire_signal(state: BlockState) -> i32 {
     if is_wire(state) {
@@ -167,70 +198,170 @@ impl RedstoneWireBlock {
         best.max(wire - 1)
     }
 
-    /// `getConnectionState`: recompute all four connection properties.
+    /// `getConnectionState`: recompute all four connection properties from the
+    /// current neighbours. The input state only contributes POWER and whether
+    /// it was a dot (`wasDot`), matching vanilla.
     fn connection_state<const N: usize>(
         &self,
         cluster: &Cluster<'_, N>,
         pos: BlockPos,
         state: BlockState,
     ) -> BlockState {
+        let was_dot = is_dot(state);
+        let power = wire_power(state);
+        let mut computed =
+            self.get_missing_connections(cluster, default_wire_state(power).encode(), pos);
+        if was_dot && is_dot(computed) {
+            return computed;
+        }
+
+        let wire = WireState::decode(computed);
+        let north = wire.north.is_connected();
+        let south = wire.south.is_connected();
+        let east = wire.east.is_connected();
+        let west = wire.west.is_connected();
+        let north_south_empty = !north && !south;
+        let east_west_empty = !east && !west;
+
+        if !west && north_south_empty {
+            computed = wire.with_side(Direction::West, RedstoneSide::Side).encode();
+        }
+        if !east && north_south_empty {
+            computed = WireState::decode(computed)
+                .with_side(Direction::East, RedstoneSide::Side)
+                .encode();
+        }
+        if !north && east_west_empty {
+            computed = WireState::decode(computed)
+                .with_side(Direction::North, RedstoneSide::Side)
+                .encode();
+        }
+        if !south && east_west_empty {
+            computed = WireState::decode(computed)
+                .with_side(Direction::South, RedstoneSide::Side)
+                .encode();
+        }
+        computed
+    }
+
+    /// `getMissingConnections`: fill in every horizontal side that is not yet
+    /// connected in `state`.
+    fn get_missing_connections<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+        state: BlockState,
+        pos: BlockPos,
+    ) -> BlockState {
+        let above = pos.above();
+        let above_state = cluster.get_block_state(above).unwrap_or(BlockState::AIR);
+        let can_connect_up = !cluster.is_redstone_conductor(above, above_state);
         let mut wire = WireState::decode(state);
-        wire.north = self.wire_connection_state(cluster, pos, Direction::North);
-        wire.east = self.wire_connection_state(cluster, pos, Direction::East);
-        wire.south = self.wire_connection_state(cluster, pos, Direction::South);
-        wire.west = self.wire_connection_state(cluster, pos, Direction::West);
+        for direction in Direction::HORIZONTAL {
+            if !wire.side(direction).is_connected() {
+                let connection = self.get_connecting_side_with_can_connect_up(
+                    cluster,
+                    pos,
+                    direction,
+                    can_connect_up,
+                );
+                wire = wire.with_side(direction, connection);
+            }
+        }
         wire.encode()
     }
 
-    /// `getWireConnectionState`.
-    fn wire_connection_state<const N: usize>(
+    /// `shouldRedstoneWireConnectTo` for the blocks implemented in this crate.
+    fn should_connect_to<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+        state: BlockState,
+        _pos: BlockPos,
+        direction: Option<Direction>,
+    ) -> bool {
+        if is_wire(state) {
+            return true;
+        }
+        if observer::is_observer(state) {
+            return direction
+                .is_some_and(|direction| direction == observer::observer_facing(state));
+        }
+        if repeater::is_repeater(state) {
+            return direction.is_some_and(|direction| {
+                let facing = repeater::repeater_facing(state);
+                facing == direction || facing.opposite() == direction
+            });
+        }
+        direction.is_some()
+            && cluster
+                .palette()
+                .get(state)
+                .is_some_and(|block| block.is_signal_source(state))
+    }
+
+    /// `canSurviveOn`: a sturdy top face (or a hopper, not implemented yet).
+    fn can_survive_on<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+        pos: BlockPos,
+        state: BlockState,
+    ) -> bool {
+        cluster.is_face_sturdy(pos, state, Direction::Up)
+    }
+
+    /// `getConnectingSide(level, pos, direction)`.
+    fn get_connecting_side<const N: usize>(
         &self,
         cluster: &Cluster<'_, N>,
         pos: BlockPos,
         direction: Direction,
     ) -> RedstoneSide {
-        let neighbor = pos.relative(direction);
-        let neighbor_state = cluster.get_block_state(neighbor).unwrap_or(BlockState::AIR);
         let above = pos.above();
         let above_state = cluster.get_block_state(above).unwrap_or(BlockState::AIR);
-
-        if !cluster.is_redstone_conductor(above, above_state) {
-            let neighbor_above = cluster
-                .get_block_state(neighbor.above())
-                .unwrap_or(BlockState::AIR);
-            if cluster.is_redstone_conductor(neighbor, neighbor_state)
-                && !cluster.is_redstone_conductor(neighbor.above(), neighbor_above)
-            {
-                return RedstoneSide::Up;
-            }
-            if self.can_connect_to(cluster, neighbor_state, direction) {
-                return RedstoneSide::Side;
-            }
-        }
-        RedstoneSide::None
+        let can_connect_up = !cluster.is_redstone_conductor(above, above_state);
+        self.get_connecting_side_with_can_connect_up(cluster, pos, direction, can_connect_up)
     }
 
-    /// `canConnectTo`. `direction` points from the wire toward the neighbor.
-    fn can_connect_to<const N: usize>(
+    /// `getConnectingSide(level, pos, direction, canConnectUp)`.
+    fn get_connecting_side_with_can_connect_up<const N: usize>(
         &self,
         cluster: &Cluster<'_, N>,
-        state: BlockState,
+        pos: BlockPos,
         direction: Direction,
-    ) -> bool {
-        if is_wire(state) {
-            return true;
+        can_connect_up: bool,
+    ) -> RedstoneSide {
+        let relative_pos = pos.relative(direction);
+        let relative_state = cluster
+            .get_block_state(relative_pos)
+            .unwrap_or(BlockState::AIR);
+        if can_connect_up {
+            // TrapDoorBlock is not implemented in this crate yet.
+            let is_placeable_above = self.can_survive_on(cluster, relative_pos, relative_state);
+            if is_placeable_above {
+                let above_pos = relative_pos.above();
+                let above_state = cluster
+                    .get_block_state(above_pos)
+                    .unwrap_or(BlockState::AIR);
+                if self.should_connect_to(cluster, above_state, above_pos, None) {
+                    if cluster.is_face_sturdy(relative_pos, relative_state, direction.opposite()) {
+                        return RedstoneSide::Up;
+                    }
+                    return RedstoneSide::Side;
+                }
+            }
         }
-        if repeater::is_repeater(state) {
-            let facing = repeater::repeater_facing(state);
-            return facing == direction || facing.opposite() == direction;
+
+        let below_pos = relative_pos.below();
+        let below_state = cluster
+            .get_block_state(below_pos)
+            .unwrap_or(BlockState::AIR);
+        if !self.should_connect_to(cluster, relative_state, relative_pos, Some(direction))
+            && (cluster.is_redstone_conductor(relative_pos, relative_state)
+                || !self.should_connect_to(cluster, below_state, below_pos, None))
+        {
+            RedstoneSide::None
+        } else {
+            RedstoneSide::Side
         }
-        if observer::is_observer(state) {
-            return direction == observer::observer_facing(state);
-        }
-        cluster
-            .palette()
-            .get(state)
-            .is_some_and(|block| block.is_signal_source(state))
     }
 
     /// `updateNeighborsOfNeighboringWires`.
@@ -274,9 +405,11 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
             return;
         }
 
-        // Vanilla computes connections in `getStateForPlacement`; without a
-        // placement context we compute them here on a fresh placement.
-        let connected = self.connection_state(cluster, pos, state);
+        // Vanilla computes connections in `getStateForPlacement` from the
+        // cross state (`getStateForPlacement`); without a placement context we
+        // compute them here on a fresh placement.
+        let cross = cross_wire_state(wire_power(state)).encode();
+        let connected = self.connection_state(cluster, pos, cross);
         if connected != state {
             cluster.set_block(pos, connected, 2);
         }
@@ -328,29 +461,25 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
         let state = *args.state;
         match args.direction_to_neighbour {
             Direction::Down => {
-                let below = *args.neighbor_pos;
-                if cluster.is_face_sturdy(below, *args.neighbor_state, Direction::Up) {
-                    state
-                } else {
+                if !self.can_survive_on(cluster, *args.neighbor_pos, *args.neighbor_state) {
                     BlockState::AIR
+                } else {
+                    state
                 }
             }
             Direction::Up => self.connection_state(cluster, pos, state),
             direction => {
-                let side_connection = self.wire_connection_state(cluster, pos, direction);
+                let side_connection = self.get_connecting_side(cluster, pos, direction);
                 let current = WireState::decode(state).side(direction);
                 if side_connection.is_connected() == current.is_connected() && !is_cross(state) {
                     WireState::decode(state)
                         .with_side(direction, side_connection)
                         .encode()
                 } else {
-                    let cross = WireState::decode(state)
-                        .with_side(Direction::North, RedstoneSide::Side)
-                        .with_side(Direction::East, RedstoneSide::Side)
-                        .with_side(Direction::South, RedstoneSide::Side)
-                        .with_side(Direction::West, RedstoneSide::Side)
-                        .with_side(direction, side_connection);
-                    self.connection_state(cluster, pos, cross.encode())
+                    let cross = cross_wire_state(wire_power(state))
+                        .with_side(direction, side_connection)
+                        .encode();
+                    self.connection_state(cluster, pos, cross)
                 }
             }
         }
@@ -434,28 +563,26 @@ impl<const N: usize> Block<N> for RedstoneWireBlock {
     }
 
     fn get_signal(&self, args: SignalArgs<'_, N>) -> i32 {
-        if !args.cluster.should_signal() {
+        if !args.cluster.should_signal() || args.direction == Direction::Down {
             return 0;
         }
-        let wire = WireState::decode(*args.state);
-        let power = wire.power as i32;
+        let power = wire_power(*args.state) as i32;
         if power == 0 {
             return 0;
         }
         // `direction` points from the receiver toward this wire. The support
         // below (direction UP) is weakly powered; the block above (direction
-        // DOWN) is not; horizontal receivers only when the matching connection
-        // is not NONE.
-        match args.direction {
-            Direction::Down => 0,
-            Direction::Up => power,
-            _ => {
-                if wire.side(args.direction.opposite()) == RedstoneSide::None {
-                    0
-                } else {
-                    power
-                }
-            }
+        // DOWN) is not; horizontal receivers only when the current connection
+        // state points toward them.
+        if args.direction == Direction::Up {
+            return power;
+        }
+        let connection_state = self.connection_state(args.cluster, *args.position, *args.state);
+        let wire = WireState::decode(connection_state);
+        if wire.side(args.direction.opposite()).is_connected() {
+            power
+        } else {
+            0
         }
     }
 }

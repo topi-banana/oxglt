@@ -176,6 +176,9 @@ pub struct Cluster<'block, const N: usize> {
     /// Rust cannot alias it the way vanilla's chunk map does while it is
     /// mutably borrowed, so cluster lookups miss it for that window.
     ticking_pos: Option<BlockPos>,
+    /// Whether the entity currently out for its tick is a real block entity
+    /// (as opposed to a regular entity such as `PrimedTnt`).
+    ticking_is_block_entity: bool,
     /// `remove_block_entity` hit [`Cluster::ticking_pos`]: mark the entity
     /// removed when its tick returns, like vanilla's `setRemoved` reaching
     /// the same object through the chunk map.
@@ -203,6 +206,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
             pending_block_entities: Vec::new(),
             ticking_block_entities: false,
             ticking_pos: None,
+            ticking_is_block_entity: false,
             ticking_removal: false,
         }
     }
@@ -393,11 +397,12 @@ impl<'block, const N: usize> Cluster<'block, N> {
         }
 
         let moved_by_piston = (flags & UPDATE_MOVE_BY_PISTON) != 0;
+        let block_changed = !self.same_block(old_state, state);
 
         // `LevelChunk#setBlockState`: when the block type changes and the old
         // block owned a block entity, run its `preRemoveSideEffects` (unless
         // the write skips side effects), then remove the entity.
-        if !self.same_block(old_state, state)
+        if block_changed
             && self
                 .palette
                 .get(old_state)
@@ -409,9 +414,12 @@ impl<'block, const N: usize> Cluster<'block, N> {
             self.remove_block_entity(pos);
         }
 
-        // `LevelChunk#setBlockState` runs the old block's `onRemove` then the
-        // new block's `onPlace` before `markAndNotifyBlock` notifies neighbors.
-        if let Some(old_block) = self.palette.get(old_state) {
+        // `LevelChunk#setBlockState`: `affectNeighborsAfterRemoval` only runs
+        // when the block type changes with neighbor updates or a piston move.
+        if block_changed
+            && ((flags & UPDATE_NEIGHBORS) != 0 || moved_by_piston)
+            && let Some(old_block) = self.palette.get(old_state)
+        {
             old_block.on_remove(OnRemoveArgs {
                 cluster: self,
                 state: &old_state,
@@ -421,6 +429,14 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 flags,
             });
         }
+
+        // `LevelChunk#setBlockState`: if the removal hook changed the block at
+        // this position, the write is dropped before `onPlace`.
+        let current_block_state = self.get_block_state(pos);
+        if !current_block_state.is_some_and(|current| self.same_block(current, state)) {
+            return false;
+        }
+
         if (flags & UPDATE_SKIP_ON_PLACE) == 0
             && let Some(new_block) = self.palette.get(state)
         {
@@ -432,6 +448,13 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 moved_by_piston,
                 flags,
             });
+        }
+
+        // `Level#setBlock` re-reads the state after `onPlace`; if the hook
+        // replaced it again (e.g. an observer clearing POWERED, or TNT priming
+        // itself), the outer call skips all neighbor and shape updates.
+        if self.get_block_state(pos) != Some(state) {
+            return true;
         }
 
         if (flags & UPDATE_NEIGHBORS) != 0 {
@@ -578,7 +601,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
             let Some(entity) = self.block_entities[i].as_ref() else {
                 continue;
             };
-            if entity.is_removed() || entity.pos() != pos {
+            if entity.is_removed() || entity.pos() != pos || !entity.is_block_entity() {
                 continue;
             }
             let mut entity = self.block_entities[i].take().unwrap();
@@ -591,11 +614,9 @@ impl<'block, const N: usize> Cluster<'block, N> {
             self.block_entities[i] = Some(entity);
             return;
         }
-        if let Some(index) = self
-            .pending_block_entities
-            .iter()
-            .position(|entity| !entity.is_removed() && entity.pos() == pos)
-        {
+        if let Some(index) = self.pending_block_entities.iter().position(|entity| {
+            !entity.is_removed() && entity.pos() == pos && entity.is_block_entity()
+        }) {
             let mut entity = self.pending_block_entities.remove(index);
             entity.pre_remove_side_effects(PreRemoveSideEffectsArgs {
                 cluster: self,
@@ -1043,24 +1064,28 @@ impl<'block, const N: usize> Cluster<'block, N> {
         entity.clear_removed();
         let pos = entity.pos();
 
-        if let Some(slot) = self.block_entities.iter_mut().find(|slot| {
-            slot.as_ref()
-                .is_some_and(|entity| !entity.is_removed() && entity.pos() == pos)
-        }) {
-            if let Some(mut old) = slot.take() {
-                old.set_removed();
+        // Only real block entities replace an existing block entity at the
+        // same position; regular entities stored in this list (PrimedTnt) can
+        // share the position with a block entity and with each other.
+        if entity.is_block_entity() {
+            if let Some(slot) = self.block_entities.iter_mut().find(|slot| {
+                slot.as_ref().is_some_and(|entity| {
+                    entity.is_block_entity() && !entity.is_removed() && entity.pos() == pos
+                })
+            }) {
+                if let Some(mut old) = slot.take() {
+                    old.set_removed();
+                }
+                *slot = Some(entity);
+                return;
             }
-            *slot = Some(entity);
-            return;
-        }
-        if let Some(slot) = self
-            .pending_block_entities
-            .iter_mut()
-            .find(|entity| !entity.is_removed() && entity.pos() == pos)
-        {
-            let mut old = core::mem::replace(slot, entity);
-            old.set_removed();
-            return;
+            if let Some(slot) = self.pending_block_entities.iter_mut().find(|entity| {
+                entity.is_block_entity() && !entity.is_removed() && entity.pos() == pos
+            }) {
+                let mut old = core::mem::replace(slot, entity);
+                old.set_removed();
+                return;
+            }
         }
 
         if self.ticking_block_entities {
@@ -1076,8 +1101,8 @@ impl<'block, const N: usize> Cluster<'block, N> {
     pub fn remove_block_entity(&mut self, pos: BlockPos) {
         if let Some(entity) = self.get_block_entity_mut(pos) {
             entity.set_removed();
-        } else if self.ticking_pos == Some(pos) {
-            // The entity is out of its slot for its own tick; vanilla's
+        } else if self.ticking_pos == Some(pos) && self.ticking_is_block_entity {
+            // The block entity is out of its slot for its own tick; vanilla's
             // `setRemoved` reaches the same object through the chunk map, so
             // mark it when the tick returns.
             self.ticking_removal = true;
@@ -1085,14 +1110,26 @@ impl<'block, const N: usize> Cluster<'block, N> {
     }
 
     /// `LevelChunk#getBlockEntity` with `EntityCreationType.CHECK`: the live
-    /// entity at `pos`, without creating one. Removed entities read as
+    /// block entity at `pos`, without creating one. Removed entities read as
     /// absent, like vanilla dropping them from the chunk map.
     pub fn get_block_entity(&self, pos: BlockPos) -> Option<&dyn BlockEntity<N>> {
         self.block_entities
             .iter()
             .filter_map(|slot| slot.as_deref())
             .chain(self.pending_block_entities.iter().map(|entity| &**entity))
-            .find(|entity| !entity.is_removed() && entity.pos() == pos)
+            .find(|entity| entity.is_block_entity() && !entity.is_removed() && entity.pos() == pos)
+    }
+
+    /// Finds a live entity at `pos` by concrete type. The cluster's ticking
+    /// list also stores non-block entities such as `PrimedTnt`, so callers
+    /// that model `instanceof` checks need a type-aware lookup.
+    pub fn find_entity_at<T: 'static>(&self, pos: BlockPos) -> Option<&T> {
+        self.block_entities
+            .iter()
+            .filter_map(|slot| slot.as_deref())
+            .chain(self.pending_block_entities.iter().map(|entity| &**entity))
+            .filter(|entity| !entity.is_removed() && entity.pos() == pos)
+            .find_map(|entity| entity.as_any().downcast_ref::<T>())
     }
 
     /// Mutable [`Cluster::get_block_entity`].
@@ -1102,6 +1139,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
     ) -> Option<&mut (dyn BlockEntity<N> + '_)> {
         for slot in &mut self.block_entities {
             if let Some(entity) = slot.as_deref_mut()
+                && entity.is_block_entity()
                 && !entity.is_removed()
                 && entity.pos() == pos
             {
@@ -1109,7 +1147,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
             }
         }
         for entity in &mut self.pending_block_entities {
-            if !entity.is_removed() && entity.pos() == pos {
+            if entity.is_block_entity() && !entity.is_removed() && entity.pos() == pos {
                 return Some(&mut **entity);
             }
         }
@@ -1222,6 +1260,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 // in place) and removals only mark.
                 let mut entity = self.block_entities[i].take().unwrap();
                 self.ticking_pos = Some(pos);
+                self.ticking_is_block_entity = entity.is_block_entity();
                 // `BoundTickingBlockEntity#tick` re-reads the state from chunk
                 // storage and skips entities whose type no longer matches it.
                 if let Some(state) = self.get_block_state(pos)
@@ -1234,6 +1273,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
                     });
                 }
                 self.ticking_pos = None;
+                self.ticking_is_block_entity = false;
 
                 // Removals that could not reach the entity while it was out:
                 // `remove_block_entity` at its position, or its chunk being

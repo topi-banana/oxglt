@@ -97,8 +97,6 @@ impl<const N: usize> Block<N> for ObserverBlock {
             let new_state = observer_with_powered(state, false);
             cluster.set_block(pos, new_state, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE);
             diode::notify_powered_change(cluster, pos, new_state, observer_facing(state));
-        } else if args.moved_by_piston && !observer_powered(state) {
-            self.start_signal(cluster, pos, state);
         }
     }
 
