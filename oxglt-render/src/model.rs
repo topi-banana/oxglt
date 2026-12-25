@@ -1176,6 +1176,17 @@ fn comparator_model(subtract: bool, powered: bool) -> RawModel {
     }
 }
 
+/// Vanilla rotates the piston side texture so it stays upright on each face
+/// of the cube (see `template_piston` and `template_piston_head`).
+fn piston_side_rotation(dir: Direction) -> u16 {
+    match dir {
+        Direction::Down => 180,
+        Direction::East => 90,
+        Direction::West => 270,
+        Direction::Up | Direction::North | Direction::South => 0,
+    }
+}
+
 fn piston_base_model(sticky: bool, extended: bool) -> RawModel {
     let mut textures = BTreeMap::new();
     textures.insert(
@@ -1204,12 +1215,14 @@ fn piston_base_model(sticky: bool, extended: bool) -> RawModel {
         // The base body retracts 4 px to make room for the extended arm.
         let mut body_faces = Vec::new();
         for dir in Direction::ALL {
-            let (texture, cullface) = match dir {
-                Direction::North => ("#inner", Some(dir)),
-                Direction::South => ("#bottom", Some(dir)),
-                _ => ("#side", Some(dir)),
+            let (texture, uv, cullface) = match dir {
+                Direction::North => ("#inner", [0.0, 0.0, 16.0, 16.0], None),
+                Direction::South => ("#bottom", [0.0, 0.0, 16.0, 16.0], Some(dir)),
+                _ => ("#side", [0.0, 4.0, 16.0, 16.0], Some(dir)),
             };
-            body_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, cullface)));
+            let mut face = rf(uv, texture, cullface);
+            face.rotation = piston_side_rotation(dir);
+            body_faces.push((dir, face));
         }
         body_faces.sort_by_key(|(d, _)| *d as u8);
         elements.push(RawElement {
@@ -1219,22 +1232,6 @@ fn piston_base_model(sticky: bool, extended: bool) -> RawModel {
             shade: true,
             faces: body_faces,
         });
-        let mut rod_faces = Vec::new();
-        for dir in Direction::ALL {
-            let texture = match dir {
-                Direction::North | Direction::South => "#inner",
-                _ => "#side",
-            };
-            rod_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, None)));
-        }
-        rod_faces.sort_by_key(|(d, _)| *d as u8);
-        elements.push(RawElement {
-            from: [6.0, 6.0, 0.0],
-            to: [10.0, 10.0, 4.0],
-            rotation: None,
-            shade: true,
-            faces: rod_faces,
-        });
     } else {
         let mut faces = Vec::new();
         for dir in Direction::ALL {
@@ -1243,7 +1240,9 @@ fn piston_base_model(sticky: bool, extended: bool) -> RawModel {
                 Direction::South => ("#bottom", Some(dir)),
                 _ => ("#side", Some(dir)),
             };
-            faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, cullface)));
+            let mut face = rf([0.0, 0.0, 16.0, 16.0], texture, cullface);
+            face.rotation = piston_side_rotation(dir);
+            faces.push((dir, face));
         }
         faces.sort_by_key(|(d, _)| *d as u8);
         elements.push(RawElement {
@@ -1276,17 +1275,20 @@ fn piston_head_model(sticky: bool, short: bool) -> RawModel {
         "minecraft:block/piston_side".to_string(),
     );
     textures.insert(
-        "inner".to_string(),
-        "minecraft:block/piston_inner".to_string(),
+        "unsticky".to_string(),
+        "minecraft:block/piston_top".to_string(),
     );
 
     let mut plate_faces = Vec::new();
     for dir in Direction::ALL {
-        let (texture, cullface) = match dir {
-            Direction::North => ("#platform", Some(dir)),
-            _ => ("#side", Some(dir)),
+        let (texture, uv, cullface) = match dir {
+            Direction::North => ("#platform", [0.0, 0.0, 16.0, 16.0], Some(dir)),
+            Direction::South => ("#unsticky", [0.0, 0.0, 16.0, 16.0], None),
+            _ => ("#side", [0.0, 0.0, 16.0, 4.0], Some(dir)),
         };
-        plate_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, cullface)));
+        let mut face = rf(uv, texture, cullface);
+        face.rotation = piston_side_rotation(dir);
+        plate_faces.push((dir, face));
     }
     plate_faces.sort_by_key(|(d, _)| *d as u8);
     let plate = RawElement {
@@ -1296,16 +1298,27 @@ fn piston_head_model(sticky: bool, short: bool) -> RawModel {
         shade: true,
         faces: plate_faces,
     };
-    let mut rod_faces = Vec::new();
-    for dir in Direction::ALL {
-        let texture = match dir {
-            Direction::North | Direction::South => "#inner",
-            _ => "#side",
-        };
-        rod_faces.push((dir, rf([0.0, 0.0, 16.0, 16.0], texture, None)));
-    }
+
+    let (rod_u1, rod_west_u1) = if short { (4.0, 4.0) } else { (0.0, 0.0) };
+    let mut rod_faces = vec![
+        (Direction::Up, {
+            let mut face = rf([rod_u1, 0.0, 16.0, 4.0], "#side", None);
+            face.rotation = 270;
+            face
+        }),
+        (Direction::Down, {
+            let mut face = rf([rod_u1, 0.0, 16.0, 4.0], "#side", None);
+            face.rotation = 90;
+            face
+        }),
+        (
+            Direction::West,
+            rf([16.0, 4.0, rod_west_u1, 0.0], "#side", None),
+        ),
+        (Direction::East, rf([rod_u1, 0.0, 16.0, 4.0], "#side", None)),
+    ];
     rod_faces.sort_by_key(|(d, _)| *d as u8);
-    let rod_end = if short { 12.0 } else { 16.0 };
+    let rod_end = if short { 16.0 } else { 20.0 };
     let rod = RawElement {
         from: [6.0, 6.0, 4.0],
         to: [10.0, 10.0, rod_end],
