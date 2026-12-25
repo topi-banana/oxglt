@@ -237,6 +237,25 @@ pub fn fallback_texture(resloc: &str) -> crate::pack::TextureImage {
             }
             img
         }
+        "redstone_block" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [122, 24, 18], 97);
+            // Dark seams framing four compact redstone clusters.
+            for i in 0..16 {
+                set16(&mut img, 7, i, [78, 14, 12, 255]);
+                set16(&mut img, 8, i, [86, 16, 14, 255]);
+                set16(&mut img, i, 7, [78, 14, 12, 255]);
+                set16(&mut img, i, 8, [86, 16, 14, 255]);
+            }
+            for &(ox, oy) in &[(0u32, 0u32), (9, 0), (0, 9), (9, 9)] {
+                set16_rect(&mut img, ox + 2, oy + 2, ox + 5, oy + 5, [170, 36, 26, 255]);
+                set16_rect(&mut img, ox + 2, oy + 2, ox + 4, oy + 4, [214, 58, 38, 255]);
+                set16(&mut img, ox + 3, oy + 3, [252, 104, 68, 255]);
+                set16(&mut img, ox + 1, oy + 3, [146, 28, 22, 255]);
+                set16(&mut img, ox + 3, oy + 1, [146, 28, 22, 255]);
+            }
+            img
+        }
         "redstone_torch" | "redstone_torch_off" => {
             let on = name == "redstone_torch";
             let mut img = blank(16);

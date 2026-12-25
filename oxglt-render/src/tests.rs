@@ -375,6 +375,52 @@ fn camera_fov_and_shader_change_the_image() {
 }
 
 #[test]
+fn redstone_block_renders_as_opaque_red_cube() {
+    let state = oxglt_blocks::redstone::REDSTONE_BLOCK_STATE;
+    assert!(crate::blocks::is_opaque_cube(state));
+    assert_eq!(
+        crate::model::state_model(state)
+            .expect("redstone block model")
+            .model,
+        "block/redstone_block"
+    );
+
+    let mut cluster = Cluster::new(palette());
+    cluster.set_block_state(BlockPos::new(0, 0, 0), state);
+    let sky = render_test(&Cluster::new(palette()), None);
+    let image = render_test(&cluster, None);
+    assert_ne!(image, sky);
+    let center = image.pixel(32, 32);
+    assert!(
+        center[0] > center[1].saturating_add(30)
+            && center[0] > center[2].saturating_add(30)
+            && center[0] > 40,
+        "expected red redstone block pixels, got {center:?}"
+    );
+
+    // Resource-pack blockstate/model overrides must be picked up too.
+    let mut pack = ResourcePack::new();
+    pack.insert(
+        "assets/minecraft/blockstates/redstone_block.json",
+        r#"{"variants":{"":{"model":"block/custom_redstone_block"}}}"#,
+    );
+    pack.insert(
+        "assets/minecraft/models/block/custom_redstone_block.json",
+        r#"{"parent":"block/cube_all","textures":{"all":"minecraft:block/custom_redstone"}}"#,
+    );
+    pack.insert(
+        "assets/minecraft/textures/block/custom_redstone.png",
+        solid_color_png([20, 40, 230, 255]),
+    );
+    let custom = render_test(&cluster, Some(&pack));
+    let center = custom.pixel(32, 32);
+    assert!(
+        center[2] > center[0] * 2 && center[2] > 90,
+        "expected blue override, got {center:?}"
+    );
+}
+
+#[test]
 fn translucent_blocks_render() {
     let mut cluster = Cluster::new(palette());
     cluster.set_block_state(BlockPos::new(0, 0, 0), SLIME);
