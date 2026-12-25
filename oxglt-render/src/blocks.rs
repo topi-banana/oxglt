@@ -8,6 +8,7 @@
 use oxglt_blocks::note_block::is_note_block;
 use oxglt_blocks::piston::{HONEY, SLIME, is_piston_base, is_piston_head};
 use oxglt_blocks::redstone::observer::is_observer;
+use oxglt_blocks::redstone::redstone_block::is_redstone_block;
 use oxglt_blocks::tnt::is_tnt;
 use oxglt_util::blockstate::BlockState;
 
@@ -36,6 +37,7 @@ pub fn is_opaque_cube(state: BlockState) -> bool {
         || is_piston_base(state)
         || is_note_block(state)
         || is_tnt(state)
+        || is_redstone_block(state)
 }
 
 /// Whether a full-cube block has translucent/semi-transparent rendering.
