@@ -185,8 +185,9 @@ impl ResourcePack {
                     let normalized = entry_name.replace('\\', "/");
                     archive
                         .file_names()
+                        .filter_map(Result::ok)
                         .find(|name| name.replace('\\', "/").eq_ignore_ascii_case(&normalized))
-                        .map(str::to_string)?
+                        .map(|name| name.into_owned())?
                 };
                 let mut file = archive.by_name(&resolved).ok()?;
                 let mut bytes = Vec::new();
@@ -249,7 +250,7 @@ fn dir_has_pack_content(path: &Path) -> bool {
 fn find_zip_prefix(archive: &ZipArchive<fs::File>) -> Option<String> {
     let mut meta_prefixes: Vec<String> = Vec::new();
     let mut asset_prefixes: Vec<(usize, String)> = Vec::new();
-    for raw_name in archive.file_names() {
+    for raw_name in archive.file_names().flatten() {
         let name = raw_name.replace('\\', "/");
         if let Some(prefix) = name.strip_suffix("pack.mcmeta") {
             // Ignore pack.mcmeta files that belong to the assets tree (e.g.

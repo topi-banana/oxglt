@@ -22,7 +22,7 @@ fn builds_fallback_atlas_without_pack() {
         assert!(sprite.width() > 0.0 && sprite.height() > 0.0);
         assert_eq!(atlas.sources.get(key), Some(&TextureSource::Fallback));
     }
-    let [w, h] = atlas.handle.size();
+    let [w, h] = atlas.handle.resolution();
     assert!(w.is_power_of_two());
     assert!(h.is_power_of_two());
     // Sprites must not overlap within the atlas.

@@ -478,7 +478,7 @@ pub fn draw_world(
     });
 
     let focal = (rect.height() * 0.5) / (camera.fov_y * 0.5).tan();
-    let [atlas_w, atlas_h] = textures.atlas.handle.size();
+    let [atlas_w, atlas_h] = textures.atlas.handle.resolution();
     let atlas_size = [atlas_w.max(1) as f32, atlas_h.max(1) as f32];
     let mut mesh = Mesh::with_texture(textures.atlas.handle.id());
     mesh.reserve_triangles(queued.len() * 2);
