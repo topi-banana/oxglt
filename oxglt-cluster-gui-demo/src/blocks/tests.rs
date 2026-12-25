@@ -1,4 +1,5 @@
 use super::*;
+use oxglt_blocks::tnt::{TNT_STATE, TNT_UNSTABLE_STATE};
 
 #[test]
 fn palette_registers_all_blocks_and_solid_variants() {
@@ -58,14 +59,16 @@ fn palette_registers_all_blocks_and_solid_variants() {
     );
     assert!(palette.get(SLIME).is_some());
     assert!(palette.get(HONEY).is_some());
+    assert!(palette.get(tnt_state(false)).is_some());
+    assert!(palette.get(tnt_state(true)).is_some());
     assert!(palette.get(BlockState::AIR).is_none());
 }
 
 #[test]
 fn hotbar_slots_and_keys_cover_all_items() {
-    assert_eq!(BlockKind::ALL.len(), 13);
+    assert_eq!(BlockKind::ALL.len(), 14);
     let keys = [
-        '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'y', 'u', 'i',
+        '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'y', 'u', 'i', 'j',
     ];
     for (kind, key) in BlockKind::ALL.iter().zip(keys) {
         assert_eq!(kind.key(), key);
@@ -81,8 +84,10 @@ fn hotbar_slots_and_keys_cover_all_items() {
     // Slime/honey collide like full blocks but stay translucent for rendering.
     assert!(!is_opaque_cube(SLIME));
     assert!(!is_opaque_cube(HONEY));
+    assert!(is_opaque_cube(tnt_state(false)));
     assert!(is_full_cube(SLIME));
     assert!(is_full_cube(HONEY));
+    assert!(is_full_cube(tnt_state(false)));
     assert!(is_full_cube(piston_state(Direction::Up, false, true)));
 }
 
@@ -155,6 +160,10 @@ fn describes_states_like_the_tui() {
     assert_eq!(block_name(SLIME), "Slime Block");
     assert_eq!(short_name(HONEY), "honey");
     assert_eq!(describe_state(SLIME), vec!["sticky (piston)"]);
+    assert_eq!(block_name(TNT_UNSTABLE_STATE), "TNT");
+    assert_eq!(short_name(TNT_UNSTABLE_STATE), "tnt");
+    assert_eq!(describe_state(TNT_STATE), vec!["unstable: no"]);
+    assert_eq!(describe_state(TNT_UNSTABLE_STATE), vec!["unstable: yes"]);
     let head = oxglt_blocks::piston::head_state(Direction::West, PistonType::Sticky, true);
     assert_eq!(block_name(head), "Piston Head");
     assert_eq!(

@@ -78,14 +78,16 @@ Supported blocks and textures:
 | 11 (`y`) | Sticky Piston | `sticky_piston[_extended]`, `piston_top_sticky` |
 | 12 (`u`) | Slime Block | `slime_block` |
 | 13 (`i`) | Honey Block | `honey_block` (`honey_block_top/side/bottom`) |
+| 14 (`j`) | TNT | `tnt`, `tnt_top`, `tnt_side`, `tnt_bottom` (primed TNT entity uses `tnt_top/side/bottom`) |
 
 The redstone dust renders with vanilla multipart connection models and the
 vanilla power-level color; torches, repeaters, comparators, observers,
-pistons, slime/honey blocks and solid cubes use the pack's PNGs. Piston heads
-and moving-piston block entities render the piston arm and the block being
-moved while a piston extends or retracts. Flat items use their vanilla item
-sprites (`item/redstone`, `item/repeater`, `item/comparator`, block texture
-for torches); cubes use isometric model icons.
+pistons, TNT, slime/honey blocks and solid cubes use the pack's PNGs. Piston
+heads and moving-piston block entities render the piston arm and the block
+being moved while a piston extends or retracts, while primed TNT entities
+render the TNT model at vanilla's 0.98 entity scale. Flat items use their
+vanilla item sprites (`item/redstone`, `item/repeater`, `item/comparator`,
+block texture for torches); cubes use isometric model icons.
 
 ## Controls
 
@@ -104,7 +106,7 @@ for torches); cubes use isometric model icons.
   comparator toggles compare/subtract; sneak to bypass block interaction
 - Middle click — pick targeted block into the hotbar (including pistons,
   piston heads, slime and honey blocks)
-- `1`–`9`, `0`, `Y`, `U`, `I` / mouse wheel — select hotbar slot
+- `1`–`9`, `0`, `Y`, `U`, `I`, `J` / mouse wheel — select hotbar slot
 - Selecting a torch and right-clicking a side face places a wall torch
 - Repeaters/comparators face away from the player like vanilla; observers face
   the player (including up/down when looking vertically)
@@ -117,8 +119,8 @@ for torches); cubes use isometric model icons.
 - `P` — play/pause auto-tick
 - `t` / `T` / `.` — step 1 game tick
 - `Shift+T` — step 20 ticks
-- `F` — settle until no pending block ticks, block events or moving-piston
-  block entities remain
+- `F` — settle until no pending block ticks, block events, entities or
+  moving-piston block entities remain
 - `+` / `-` — auto-tick speed 1–120 tps
 - `Ctrl+R` — reset world and regenerate the floor
 

@@ -206,6 +206,15 @@ export class World {
     return this.#inner().gameTime;
   }
 
+  /**
+   * Live entities in registration order. Each entry is a plain object such as
+   * `{ type: "primed_tnt", position: [x, y, z], fuse, explosionPower, blockState }`.
+   * @returns {import('./index.d.ts').WorldEntity[]}
+   */
+  get entities() {
+    return this.#inner().entities;
+  }
+
   dispose() {
     if (this.#raw) {
       this.#raw.free();

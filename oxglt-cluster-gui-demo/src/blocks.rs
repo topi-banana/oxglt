@@ -21,6 +21,7 @@ use oxglt_blocks::redstone::{
     wall_torch::{is_wall_torch, wall_torch_facing, wall_torch_lit, wall_torch_state},
     wire::{WireState, is_wire, wire_power},
 };
+use oxglt_blocks::tnt::{is_tnt, tnt_state, tnt_unstable};
 use oxglt_core::{
     block::{Block, ConductorArgs},
     palette::Palette,
@@ -85,7 +86,7 @@ pub const fn is_solid_state(state: BlockState) -> bool {
 
 /// Whether `state` is a full opaque cube that hides adjacent block faces.
 pub fn is_opaque_cube(state: BlockState) -> bool {
-    is_solid_state(state) || is_observer(state) || is_piston_base(state)
+    is_solid_state(state) || is_observer(state) || is_piston_base(state) || is_tnt(state)
 }
 
 /// Whether `state` is a full cube that blocks player movement and placement.
@@ -121,12 +122,13 @@ pub enum BlockKind {
     StickyPiston,
     Slime,
     Honey,
+    Tnt,
 }
 
 impl BlockKind {
     /// Hotbar order. Slots 1-9 use the digit keys; the remaining items use
-    /// `0`, `y`, `u` and `i`.
-    pub const ALL: [BlockKind; 13] = [
+    /// `0`, `y`, `u`, `i` and `j`.
+    pub const ALL: [BlockKind; 14] = [
         BlockKind::Stone,
         BlockKind::OakPlanks,
         BlockKind::Bricks,
@@ -140,6 +142,7 @@ impl BlockKind {
         BlockKind::StickyPiston,
         BlockKind::Slime,
         BlockKind::Honey,
+        BlockKind::Tnt,
     ];
 
     /// The key label that selects this hotbar slot.
@@ -158,6 +161,7 @@ impl BlockKind {
             BlockKind::StickyPiston => 'y',
             BlockKind::Slime => 'u',
             BlockKind::Honey => 'i',
+            BlockKind::Tnt => 'j',
         }
     }
 
@@ -177,6 +181,7 @@ impl BlockKind {
             'y' | 'Y' => Some(BlockKind::StickyPiston),
             'u' | 'U' => Some(BlockKind::Slime),
             'i' | 'I' => Some(BlockKind::Honey),
+            'j' | 'J' => Some(BlockKind::Tnt),
             _ => None,
         }
     }
@@ -196,6 +201,7 @@ impl BlockKind {
             BlockKind::StickyPiston => "Sticky Piston",
             BlockKind::Slime => "Slime Block",
             BlockKind::Honey => "Honey Block",
+            BlockKind::Tnt => "TNT",
         }
     }
 
@@ -216,6 +222,7 @@ impl BlockKind {
             BlockKind::StickyPiston => "sticky_piston",
             BlockKind::Slime => "slime_block",
             BlockKind::Honey => "honey_block",
+            BlockKind::Tnt => "tnt",
         }
     }
 
@@ -237,6 +244,7 @@ impl BlockKind {
             BlockKind::StickyPiston => piston_state(facing, false, true),
             BlockKind::Slime => SLIME,
             BlockKind::Honey => HONEY,
+            BlockKind::Tnt => tnt_state(false),
         }
     }
 }
@@ -282,6 +290,8 @@ pub fn kind_for_state(state: BlockState) -> Option<BlockKind> {
         Some(BlockKind::Slime)
     } else if state == HONEY {
         Some(BlockKind::Honey)
+    } else if is_tnt(state) {
+        Some(BlockKind::Tnt)
     } else {
         None
     }
@@ -323,6 +333,8 @@ pub fn block_name(state: BlockState) -> &'static str {
         "Slime Block"
     } else if state == HONEY {
         "Honey Block"
+    } else if is_tnt(state) {
+        "TNT"
     } else {
         "Unknown Block"
     }
@@ -364,6 +376,8 @@ pub fn short_name(state: BlockState) -> &'static str {
         "slime"
     } else if state == HONEY {
         "honey"
+    } else if is_tnt(state) {
+        "tnt"
     } else {
         "block"
     }
@@ -468,6 +482,9 @@ pub fn describe_state(state: BlockState) -> Vec<String> {
     }
     if state == SLIME || state == HONEY {
         return vec!["sticky (piston)".to_string()];
+    }
+    if is_tnt(state) {
+        return vec![format!("unstable: {}", yes_no(tnt_unstable(state)))];
     }
     vec!["(no properties)".to_string()]
 }

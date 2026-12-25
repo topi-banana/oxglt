@@ -9,6 +9,7 @@ use oxglt_blocks::redstone::{
     wall_torch::wall_torch_state,
     wire::WireState,
 };
+use oxglt_blocks::tnt::{TNT_STATE, TNT_UNSTABLE_STATE};
 
 #[test]
 fn stone_model_has_six_cube_faces_with_default_texture() {
@@ -228,6 +229,25 @@ fn piston_slime_and_honey_models_bake() {
 }
 
 #[test]
+fn tnt_model_bakes_with_side_top_and_bottom_textures() {
+    let tnt = bake_model(&resolve_model(None, "block/tnt").unwrap());
+    assert_eq!(tnt.len(), 6);
+    for texture in [
+        "minecraft:block/tnt_side",
+        "minecraft:block/tnt_top",
+        "minecraft:block/tnt_bottom",
+    ] {
+        assert!(tnt.iter().any(|f| f.texture == texture), "{texture}");
+    }
+    assert!(tnt.iter().all(|f| f.cullface.is_some()));
+    assert_eq!(state_model(TNT_STATE).unwrap().model, "block/tnt");
+    assert_eq!(state_model(TNT_UNSTABLE_STATE).unwrap().model, "block/tnt");
+    let (block, props) = state_block_properties(TNT_UNSTABLE_STATE).unwrap();
+    assert_eq!(block, "tnt");
+    assert_eq!(props, vec![("unstable".to_string(), "true".to_string())]);
+}
+
+#[test]
 fn wire_component_models_have_tinted_and_overlay_faces() {
     for model in WIRE_COMPONENT_MODELS {
         let raw = resolve_model(None, model).unwrap_or_else(|| panic!("missing {model}"));
@@ -402,6 +422,11 @@ fn pack_blockstates_select_variants_rotations_and_wire_multipart() {
         ]}"#,
     )
     .unwrap();
+    std::fs::write(
+        dir.join("assets/minecraft/blockstates/tnt.json"),
+        r#"{"variants":{"unstable=false":{"model":"minecraft:block/tnt"},"unstable=true":{"model":"minecraft:block/custom/tnt_unstable"}}}"#,
+    )
+    .unwrap();
 
     let pack = ResourcePack::open(&dir).unwrap();
     let blockstates = PackBlockstates::load(&pack);
@@ -433,6 +458,15 @@ fn pack_blockstates_select_variants_rotations_and_wire_multipart() {
     assert_eq!(power.len(), 1);
     assert_eq!(power[0].model, "block/dust/power3");
     assert!(blockstates.wire_power_variants(4).is_empty());
+
+    assert_eq!(
+        blockstates.resolve_state(TNT_STATE).unwrap().model,
+        "block/tnt"
+    );
+    assert_eq!(
+        blockstates.resolve_state(TNT_UNSTABLE_STATE).unwrap().model,
+        "block/custom/tnt_unstable"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

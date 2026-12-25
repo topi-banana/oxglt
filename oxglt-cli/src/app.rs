@@ -349,12 +349,13 @@ impl App {
         }
     }
 
-    /// Ticks until no block ticks, block events or block entities remain
-    /// pending, capped so clocks terminate.
+    /// Ticks until no block ticks, block events, entities or block entities
+    /// remain pending, capped so clocks terminate.
     pub fn settle(&mut self) {
         let mut count = 0;
         while (self.cluster.pending_block_ticks() > 0
             || self.cluster.pending_block_events() > 0
+            || self.cluster.entity_count() > 0
             || self.cluster.block_entity_count() > 0)
             && count < MAX_SETTLE_TICKS
         {
@@ -362,7 +363,11 @@ impl App {
             count += 1;
         }
         let pending = self.cluster.pending_block_ticks();
-        if pending == 0 && self.cluster.pending_block_events() == 0 {
+        if pending == 0
+            && self.cluster.pending_block_events() == 0
+            && self.cluster.entity_count() == 0
+            && self.cluster.block_entity_count() == 0
+        {
             self.log(format!("settled after {count} ticks"));
         } else {
             self.log(format!("cap reached: {count} ticks, {pending} left"));

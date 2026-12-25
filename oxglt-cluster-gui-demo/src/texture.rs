@@ -566,6 +566,57 @@ pub fn fallback_texture(resloc: &str) -> TextureImage {
             }
             img
         }
+        "tnt_side" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [188, 38, 32], 89);
+            set16_rect(&mut img, 0, 5, 16, 11, [226, 216, 198, 255]);
+            for x in 0..16 {
+                put(&mut img, x, 5, [130, 26, 24, 255]);
+                put(&mut img, x, 10, [130, 26, 24, 255]);
+            }
+            for (x0, letter) in [(1u32, 'T'), (6, 'N'), (11, 'T')] {
+                let strokes: &[(u32, u32, u32, u32)] = match letter {
+                    'T' => &[(0, 0, 4, 1), (1, 1, 3, 2), (2, 3, 3, 5)],
+                    'N' => &[(0, 0, 1, 5), (3, 0, 4, 5), (1, 1, 2, 2), (2, 2, 3, 3)],
+                    _ => &[(0, 0, 4, 1), (1, 1, 3, 2), (2, 3, 3, 5)],
+                };
+                for &(sx, sy, ex, ey) in strokes {
+                    set16_rect(
+                        &mut img,
+                        x0 + sx,
+                        6 + sy,
+                        x0 + ex,
+                        6 + ey,
+                        [38, 24, 22, 255],
+                    );
+                }
+            }
+            img
+        }
+        "tnt_top" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [194, 48, 38], 91);
+            for i in 0..16 {
+                put(&mut img, i, 0, [126, 28, 24, 255]);
+                put(&mut img, i, 15, [126, 28, 24, 255]);
+                put(&mut img, 0, i, [126, 28, 24, 255]);
+                put(&mut img, 15, i, [126, 28, 24, 255]);
+            }
+            set16_rect(&mut img, 6, 6, 10, 10, [226, 216, 198, 255]);
+            set16_rect(&mut img, 7, 7, 9, 9, [72, 62, 52, 255]);
+            img
+        }
+        "tnt_bottom" => {
+            let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
+            noisy(&mut img, [146, 32, 28], 93);
+            for i in 0..16 {
+                put(&mut img, i, 0, [92, 22, 20, 255]);
+                put(&mut img, i, 15, [92, 22, 20, 255]);
+                put(&mut img, 0, i, [92, 22, 20, 255]);
+                put(&mut img, 15, i, [92, 22, 20, 255]);
+            }
+            img
+        }
         "honey_block_top" | "honey_block_bottom" | "honey_block_side" | "honey_block" => {
             let mut img = TextureImage::new(16, 16, vec![0; 16 * 16 * 4]);
             match name {

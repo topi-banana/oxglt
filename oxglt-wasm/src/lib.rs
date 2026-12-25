@@ -6,6 +6,7 @@
 //! Block states are passed as strings such as `"sticky_piston[facing=east]"`;
 //! see `state` for the accepted syntax.
 
+use oxglt_blocks::tnt::PrimedTnt;
 use oxglt_core::{
     block::{Block, ConductorArgs},
     cluster::Cluster,
@@ -64,7 +65,45 @@ pub struct World {
     cluster: Cluster<'static, SECTIONS>,
 }
 
+/// Plain-data snapshot of a live entity, converted to a JavaScript object by
+/// [`World::entities`].
+#[derive(Debug, Clone, PartialEq)]
+struct EntitySnapshot {
+    kind: &'static str,
+    position: [i32; 3],
+    fuse: Option<i32>,
+    explosion_power: Option<f32>,
+    block_state: Option<String>,
+}
+
 impl World {
+    fn entity_snapshots(&self) -> Vec<EntitySnapshot> {
+        self.cluster
+            .entities()
+            .map(|entity| {
+                let pos = entity.pos();
+                let position = [pos.x(), pos.y(), pos.z()];
+                if let Some(tnt) = entity.as_any().downcast_ref::<PrimedTnt>() {
+                    EntitySnapshot {
+                        kind: "primed_tnt",
+                        position,
+                        fuse: Some(tnt.get_fuse()),
+                        explosion_power: Some(tnt.explosion_power()),
+                        block_state: Some(format_block_state(tnt.get_block_state())),
+                    }
+                } else {
+                    EntitySnapshot {
+                        kind: "unknown",
+                        position,
+                        fuse: None,
+                        explosion_power: None,
+                        block_state: None,
+                    }
+                }
+            })
+            .collect()
+    }
+
     fn try_set_block(&mut self, x: i32, y: i32, z: i32, state: &str) -> Result<(), String> {
         let state = parse_block_state(state)?;
         if !(0..WORLD_HEIGHT).contains(&y) {
@@ -177,6 +216,41 @@ impl World {
     pub fn game_time(&self) -> f64 {
         self.cluster.game_time() as f64
     }
+
+    /// Live entities as plain JavaScript objects in registration order.
+    ///
+    /// Primed TNT is reported as
+    /// `{ type: "primed_tnt", position: [x, y, z], fuse, explosionPower, blockState }`.
+    #[wasm_bindgen(getter)]
+    pub fn entities(&self) -> js_sys::Array {
+        let entities = js_sys::Array::new();
+        for snapshot in self.entity_snapshots() {
+            let object = js_sys::Object::new();
+            set_property(&object, "type", &JsValue::from_str(snapshot.kind));
+
+            let position = js_sys::Array::new();
+            for coordinate in snapshot.position {
+                position.push(&JsValue::from(coordinate));
+            }
+            set_property(&object, "position", &position);
+
+            if let Some(fuse) = snapshot.fuse {
+                set_property(&object, "fuse", &JsValue::from(fuse));
+            }
+            if let Some(power) = snapshot.explosion_power {
+                set_property(&object, "explosionPower", &JsValue::from_f64(power as f64));
+            }
+            if let Some(state) = &snapshot.block_state {
+                set_property(&object, "blockState", &JsValue::from_str(state));
+            }
+            entities.push(&object);
+        }
+        entities
+    }
+}
+
+fn set_property(object: &js_sys::Object, key: &str, value: &JsValue) {
+    let _ = js_sys::Reflect::set(object, &JsValue::from_str(key), value);
 }
 
 impl Default for World {
@@ -419,6 +493,28 @@ mod tests {
         assert!(
             oxglt_blocks::tnt::primed_tnt_at(&world.cluster, BlockPos::new(-1, y, 0)).is_some()
         );
+    }
+
+    #[test]
+    fn world_reports_primed_tnt_entities() {
+        let mut world = World::new();
+        assert!(world.entity_snapshots().is_empty());
+
+        world.try_set_block(0, 1, 0, "tnt").unwrap();
+        world.try_set_block(1, 1, 0, "redstone_block").unwrap();
+        let snapshots = world.entity_snapshots();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].kind, "primed_tnt");
+        assert_eq!(snapshots[0].position, [0, 1, 0]);
+        assert_eq!(snapshots[0].fuse, Some(80));
+        assert_eq!(snapshots[0].explosion_power, Some(4.0));
+        assert_eq!(
+            snapshots[0].block_state.as_deref(),
+            Some("tnt[unstable=false]")
+        );
+
+        world.tick(1);
+        assert_eq!(world.entity_snapshots()[0].fuse, Some(79));
     }
 
     #[test]

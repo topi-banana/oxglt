@@ -16,6 +16,7 @@ use oxglt_blocks::{
         is_sticky_piston, piston_extended, piston_facing,
     },
     redstone::wire::is_wire,
+    tnt::{TNT_STATE, primed_tnt_at},
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -357,6 +358,44 @@ fn piston_sticky_slime_and_honey_are_placeable_and_pickable() {
     assert!(!app.use_target(false));
     assert_eq!(state_at(&app, 0, 1, 0), BlockState::AIR);
     assert!(app.log.back().unwrap().text.contains("intersect"));
+}
+
+#[test]
+fn tnt_block_placement_prime_and_entity_settle() {
+    let (_ctx, mut app) = test_app();
+
+    // The TNT hotbar slot places a vanilla TNT block.
+    app.select_slot(13);
+    assert_eq!(app.selected_kind(), BlockKind::Tnt);
+    app.target = Some(floor_hit(&app, 5, 5));
+    assert!(app.use_target(false));
+    let pos = BlockPos::new(5, 1, 5);
+    assert_eq!(state_at(&app, 5, 1, 5), TNT_STATE);
+    assert_eq!(app.cluster.entity_count(), 0);
+
+    // Powering it from an adjacent lit torch consumes the block and spawns a
+    // primed TNT entity. The entity is visible before any tick runs.
+    assert!(app.cluster.set_block(
+        BlockPos::new(5, 1, 4),
+        oxglt_blocks::redstone::torch::torch_state(true),
+        3,
+    ));
+    assert_eq!(state_at(&app, 5, 1, 5), BlockState::AIR);
+    assert_eq!(app.cluster.entity_count(), 1);
+    assert_eq!(primed_tnt_at(&app.cluster, pos).unwrap().get_fuse(), 80);
+
+    // Settling waits for transient entities as well as pending ticks.
+    app.settle();
+    assert_eq!(app.cluster.entity_count(), 0);
+    assert_eq!(app.cluster.block_entity_count(), 0);
+
+    app.target = Some(RayHit {
+        pos,
+        face: Direction::Up,
+        distance: 1.0,
+    });
+    app.pick_block();
+    assert_eq!(app.selected_kind(), BlockKind::Tnt);
 }
 
 #[test]

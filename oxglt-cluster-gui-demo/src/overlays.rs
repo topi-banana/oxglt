@@ -115,7 +115,7 @@ impl DemoApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Held: {}   •   1-9 / 0 / Y U I / scroll / click an item to select",
+                        "Held: {}   •   1-9 / 0 / Y U I J / scroll / click an item to select",
                         self.selected_kind().name()
                     ))
                     .size(13.0)
@@ -479,7 +479,7 @@ impl DemoApp {
                             "Right click        place selected block / use component",
                             "Right click        cycle repeater delay, toggle comparator mode",
                             "Middle click       pick targeted block into the hotbar",
-                            "1-9 / 0 / Y U I / mouse wheel  select hotbar slot",
+                            "1-9 / 0 / Y U I J / mouse wheel  select hotbar slot",
                             "Torch on a side    automatically places a wall torch",
                             "Observer faces the player when placed; repeaters face away",
                             "Pistons face the clicked face; power them with redstone",

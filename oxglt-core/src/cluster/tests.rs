@@ -1097,3 +1097,372 @@ fn update_from_neighbour_shapes_folds_directions_in_order() {
     .collect();
     assert_eq!(events, expected);
 }
+
+/// `(id, tick count)` pairs recorded by [`TickEntity::tick`], proving both
+/// the iteration order and that ticks mutate the entity's own data.
+type EntityTickLog = Rc<RefCell<Vec<(usize, usize)>>>;
+type OnEntityTick<const N: usize> =
+    Rc<RefCell<dyn for<'a, 'b> FnMut(&'a mut Cluster<'b, N>, BlockPos)>>;
+
+struct TickEntity<const N: usize> {
+    pos: BlockPos,
+    removed: bool,
+    id: usize,
+    ticks: usize,
+    log: EntityTickLog,
+    on_tick: Option<OnEntityTick<N>>,
+}
+
+impl<const N: usize> TickEntity<N> {
+    fn new(pos: BlockPos, id: usize, log: &EntityTickLog) -> Self {
+        Self {
+            pos,
+            removed: false,
+            id,
+            ticks: 0,
+            log: log.clone(),
+            on_tick: None,
+        }
+    }
+
+    fn boxed(pos: BlockPos, id: usize, log: &EntityTickLog) -> Box<dyn Entity<N>> {
+        Box::new(Self::new(pos, id, log))
+    }
+}
+
+impl<const N: usize> Entity<N> for TickEntity<N> {
+    fn pos(&self) -> BlockPos {
+        self.pos
+    }
+
+    fn is_removed(&self) -> bool {
+        self.removed
+    }
+
+    fn set_removed(&mut self) {
+        self.removed = true;
+    }
+
+    fn clear_removed(&mut self) {
+        self.removed = false;
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn tick(&mut self, args: EntityTickArgs<'_, '_, N>) {
+        self.ticks += 1;
+        self.log.borrow_mut().push((self.id, self.ticks));
+        if let Some(on_tick) = self.on_tick.clone() {
+            on_tick.borrow_mut()(args.cluster, *args.position);
+        }
+    }
+}
+
+#[test]
+fn ticks_entities_in_registration_order() {
+    let log = EntityTickLog::default();
+    // Deliberately not in position order; unlike block entities, multiple
+    // entities may share a position and each ticks in registration order.
+    let positions = [
+        BlockPos::new(5, 0, 0),
+        BlockPos::new(1, 0, 0),
+        BlockPos::new(5, 0, 0),
+    ];
+    let mut cluster = cluster_with_chunks::<24>(&positions);
+    for (id, &pos) in positions.iter().enumerate() {
+        cluster.add_entity(TickEntity::boxed(pos, id, &log));
+    }
+    assert_eq!(cluster.entity_count(), 3);
+    assert_eq!(cluster.entities().count(), 3);
+    assert!(cluster.get_entity(positions[0]).is_some());
+    assert!(cluster.get_entity_mut(positions[0]).is_some());
+
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (1, 1), (2, 1)]);
+    cluster.tick();
+    assert_eq!(
+        *log.borrow(),
+        [(0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)]
+    );
+}
+
+#[test]
+fn entities_registered_during_a_tick_first_tick_on_the_next_pass() {
+    let log = EntityTickLog::default();
+    let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0));
+    let mut cluster = cluster_with_chunks::<24>(&[a, b]);
+
+    let mut first = TickEntity::new(a, 0, &log);
+    let spawn_log = log.clone();
+    let action: OnEntityTick<24> =
+        Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _| {
+            if cluster.get_entity(b).is_none() {
+                cluster.add_entity(TickEntity::boxed(b, 1, &spawn_log));
+            }
+        }));
+    first.on_tick = Some(action);
+    cluster.add_entity(Box::new(first));
+
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1)]);
+    assert!(cluster.get_entity(b).is_some());
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (0, 2), (1, 1)]);
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (0, 2), (1, 1), (0, 3), (1, 2)]);
+}
+
+static ENTITY_SPAWNS: AtomicUsize = AtomicUsize::new(0);
+
+struct CountedEntity {
+    pos: BlockPos,
+    removed: bool,
+}
+
+impl<const N: usize> Entity<N> for CountedEntity {
+    fn pos(&self) -> BlockPos {
+        self.pos
+    }
+
+    fn is_removed(&self) -> bool {
+        self.removed
+    }
+
+    fn set_removed(&mut self) {
+        self.removed = true;
+    }
+
+    fn clear_removed(&mut self) {
+        self.removed = false;
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn tick(&mut self, _args: EntityTickArgs<'_, '_, N>) {
+        ENTITY_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct EntitySpawningTickBlock;
+
+impl<const N: usize> Block<N> for EntitySpawningTickBlock {
+    fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
+        args.cluster.add_entity(Box::new(CountedEntity {
+            pos: *args.position,
+            removed: false,
+        }));
+    }
+}
+
+#[test]
+fn entities_registered_by_a_scheduled_tick_tick_the_same_tick() {
+    ENTITY_SPAWNS.store(0, Ordering::Relaxed);
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(4), &EntitySpawningTickBlock);
+    let mut cluster = Cluster::<24>::new(palette);
+
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.set_block_state(pos, BlockState::new(4)).unwrap();
+    cluster.schedule_block_tick_normal(pos, BlockState::new(4), 1);
+
+    // Scheduled block ticks run before the entity pass, while
+    // `tickingEntities` is false, so the new entity ticks this same tick.
+    cluster.tick();
+    assert_eq!(ENTITY_SPAWNS.load(Ordering::Relaxed), 1);
+    cluster.tick();
+    assert_eq!(ENTITY_SPAWNS.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn removed_entities_never_tick_and_are_dropped() {
+    let log = EntityTickLog::default();
+    let positions = [
+        BlockPos::new(0, 0, 0),
+        BlockPos::new(1, 0, 0),
+        BlockPos::new(2, 0, 0),
+    ];
+    let mut cluster = cluster_with_chunks::<24>(&positions);
+    for (id, &pos) in positions.iter().enumerate() {
+        cluster.add_entity(TickEntity::boxed(pos, id, &log));
+    }
+
+    cluster.remove_entity(positions[1]);
+    assert!(cluster.get_entity(positions[1]).is_none());
+    assert_eq!(cluster.entity_count(), 2);
+
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (2, 1)]);
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (2, 1), (0, 2), (2, 2)]);
+}
+
+#[test]
+fn removing_an_entity_position_marks_every_entity_there() {
+    let log = EntityTickLog::default();
+    let pos = BlockPos::new(0, 0, 0);
+    let mut cluster = cluster_with_chunks::<24>(&[pos]);
+    cluster.add_entity(TickEntity::boxed(pos, 0, &log));
+    cluster.add_entity(TickEntity::boxed(pos, 1, &log));
+
+    cluster.remove_entity(pos);
+    assert!(cluster.get_entity(pos).is_none());
+    assert_eq!(cluster.entity_count(), 0);
+    cluster.tick();
+    assert!(log.borrow().is_empty());
+}
+
+#[test]
+fn entity_removal_during_a_tick_skips_and_prunes_the_target() {
+    let log = EntityTickLog::default();
+    let (a, b, c) = (
+        BlockPos::new(0, 0, 0),
+        BlockPos::new(1, 0, 0),
+        BlockPos::new(2, 0, 0),
+    );
+    let mut cluster = cluster_with_chunks::<24>(&[a, b, c]);
+
+    let mut first = TickEntity::new(a, 0, &log);
+    let seen = Rc::new(RefCell::new(false));
+    let action_seen = seen.clone();
+    let action: OnEntityTick<24> =
+        Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _| {
+            // Other entities stay queryable while one is out for its tick.
+            *action_seen.borrow_mut() = cluster.get_entity(c).is_some();
+            cluster.remove_entity(c);
+        }));
+    first.on_tick = Some(action);
+    cluster.add_entity(Box::new(first));
+    cluster.add_entity(TickEntity::boxed(b, 1, &log));
+    cluster.add_entity(TickEntity::boxed(c, 2, &log));
+
+    cluster.tick();
+    assert!(*seen.borrow());
+    assert_eq!(*log.borrow(), [(0, 1), (1, 1)]);
+    assert!(cluster.get_entity(c).is_none());
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (1, 1), (0, 2), (1, 2)]);
+}
+
+#[test]
+fn self_removal_during_an_entity_tick_is_applied_when_the_tick_returns() {
+    let log = EntityTickLog::default();
+    let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0));
+    let mut cluster = cluster_with_chunks::<24>(&[a, b]);
+
+    let mut first = TickEntity::new(a, 0, &log);
+    let action: OnEntityTick<24> =
+        Rc::new(RefCell::new(move |cluster: &mut Cluster<'_, 24>, _| {
+            cluster.remove_entity(a);
+        }));
+    first.on_tick = Some(action);
+    cluster.add_entity(Box::new(first));
+    cluster.add_entity(TickEntity::boxed(b, 1, &log));
+
+    // The entity is already out of its slot for its own tick, so the removal
+    // is applied when the tick returns and it drops on the next pass.
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (1, 1)]);
+    assert!(cluster.get_entity(a).is_none());
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (1, 1), (1, 2)]);
+}
+
+#[test]
+fn entities_without_a_loaded_chunk_do_not_tick() {
+    let log = EntityTickLog::default();
+    let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(16, 0, 0));
+    let mut cluster = Cluster::<24>::default();
+    cluster.get_or_create_chunk(a.chunk_pos());
+    cluster.add_entity(TickEntity::boxed(a, 0, &log));
+    cluster.add_entity(TickEntity::boxed(b, 1, &log));
+
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1)]);
+    assert!(cluster.get_entity(b).is_some());
+
+    cluster.get_or_create_chunk(b.chunk_pos());
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (0, 2), (1, 1)]);
+}
+
+#[test]
+fn unloading_a_chunk_removes_its_entities() {
+    let log = EntityTickLog::default();
+    let (a, b) = (BlockPos::new(0, 0, 0), BlockPos::new(16, 0, 0));
+    let mut cluster = cluster_with_chunks::<24>(&[a, b]);
+    cluster.add_entity(TickEntity::boxed(a, 0, &log));
+    cluster.add_entity(TickEntity::boxed(b, 1, &log));
+
+    cluster.remove_chunk(b.chunk_pos());
+    assert!(cluster.get_entity(b).is_none());
+    assert_eq!(cluster.entity_count(), 1);
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1)]);
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1), (0, 2)]);
+}
+
+#[test]
+fn lazy_chunks_do_not_tick_entities_but_keep_them() {
+    let log = EntityTickLog::default();
+    let pos = BlockPos::new(0, 0, 0);
+    let mut cluster = Cluster::<24>::default();
+    cluster.get_or_create_lazy_chunk(pos.chunk_pos());
+    cluster.add_entity(TickEntity::boxed(pos, 0, &log));
+
+    // The entity is queryable in a lazy chunk but does not tick.
+    cluster.tick();
+    cluster.tick();
+    assert!(log.borrow().is_empty());
+    assert!(cluster.get_entity(pos).is_some());
+
+    // Promotion resumes ticking on the next pass.
+    cluster.promote_chunk(pos.chunk_pos());
+    cluster.tick();
+    assert_eq!(*log.borrow(), [(0, 1)]);
+}
+
+static ENTITY_SCHED_HANDLING: AtomicUsize = AtomicUsize::new(0);
+
+struct EntityHandlingBlock;
+
+impl<const N: usize> Block<N> for EntityHandlingBlock {
+    fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
+        ENTITY_SCHED_HANDLING.store(
+            1 + args.cluster.is_handling_tick() as usize,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[test]
+fn handling_tick_is_false_for_the_entity_pass() {
+    ENTITY_SCHED_HANDLING.store(0, Ordering::Relaxed);
+    let log = EntityTickLog::default();
+    let mut palette = Palette::new();
+    palette.register(BlockState::new(1), &EntityHandlingBlock);
+    let mut cluster = Cluster::<24>::new(palette);
+    let pos = BlockPos::new(0, 0, 0);
+    cluster.set_block_state(pos, BlockState::new(1)).unwrap();
+
+    let seen = Rc::new(RefCell::new(None));
+    let action_seen = seen.clone();
+    let mut entity = TickEntity::new(pos, 0, &log);
+    entity.on_tick = Some(Rc::new(RefCell::new(
+        move |cluster: &mut Cluster<'_, 24>, _| {
+            *action_seen.borrow_mut() = Some(cluster.is_handling_tick());
+        },
+    )));
+    cluster.add_entity(Box::new(entity));
+
+    // A scheduled tick runs while handlingTick is set...
+    cluster.schedule_block_tick_normal(pos, BlockState::new(1), 1);
+    cluster.tick();
+    assert_eq!(ENTITY_SCHED_HANDLING.load(Ordering::Relaxed), 2);
+    // ...but the entity pass runs after it clears.
+    assert_eq!(*seen.borrow(), Some(false));
+}

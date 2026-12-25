@@ -689,6 +689,11 @@ return renderer.render(world, {
                   </li>
                   <li><code>world.tick(n = 1)</code> — advance the simulation</li>
                   <li><code>world.gameTime</code> — ticks simulated so far</li>
+                  <li>
+                    <code>world.entities</code> — live entity objects (for primed TNT:
+                    <code>type</code>, <code>position</code>, <code>fuse</code>,
+                    <code>explosionPower</code>, <code>blockState</code>)
+                  </li>
                 </ul>
               </div>
               <div>
@@ -780,7 +785,7 @@ return renderer.render(world, {
                 <li>
                   The last image produced by <code>renderer.render(...)</code> is displayed (you can
                   also <code>return</code> it). Use <code>console.log</code> to print to the panel
-                  below the preview.
+                  below the preview, e.g. <code>console.log(world.entities)</code>.
                 </li>
                 <li>
                   Packs uploaded in the toolbar become the default for <code>new Renderer()</code>;

@@ -6,7 +6,7 @@ use oxglt_core::{
     cluster::Cluster,
     palette::Palette,
 };
-use oxglt_util::pos::BlockPos;
+use oxglt_util::{blockstate::BlockState, pos::BlockPos};
 
 use crate::{
     Camera, ShaderSettings,
@@ -384,6 +384,40 @@ fn translucent_blocks_render() {
         center[1] > center[0],
         "slime should be green-ish: {center:?}"
     );
+}
+
+#[test]
+fn primed_tnt_entity_renders_with_the_tnt_model() {
+    let mut cluster = Cluster::new(palette());
+    let sky = render_test(&cluster, None);
+
+    let pos = BlockPos::new(0, 0, 0);
+    assert!(oxglt_blocks::tnt::prime(&mut cluster, pos));
+    let image = render_test(&cluster, None);
+    assert_ne!(image, sky);
+    let changed = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(sky.rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .map(|(a, _)| a)
+        .collect::<Vec<_>>();
+    assert!(!changed.is_empty(), "TNT entity changed no pixels");
+    assert!(
+        changed.iter().any(|px| {
+            px[0] > px[1].saturating_add(30) && px[0] > px[2].saturating_add(30) && px[0] > 60
+        }),
+        "expected red TNT pixels in rendered image"
+    );
+
+    // The entity renders even though no TNT block exists at its position.
+    assert_eq!(
+        cluster.get_block_state(pos).unwrap_or(BlockState::AIR),
+        BlockState::AIR
+    );
+    assert_eq!(cluster.entity_count(), 1);
 }
 
 #[test]

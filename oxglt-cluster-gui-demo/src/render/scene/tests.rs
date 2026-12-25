@@ -305,6 +305,7 @@ fn scene_textures_build_builtin_atlas_and_wire_models() {
         "block/moving_piston",
         "block/slime_block",
         "block/honey_block",
+        "block/tnt",
     ] {
         assert!(scene.models.contains_key(name), "missing model {name}");
         assert!(!scene.model_faces(name).is_empty(), "empty model {name}");
@@ -325,6 +326,37 @@ fn scene_textures_build_builtin_atlas_and_wire_models() {
                     .all(|uv| uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0)
             })
     );
+}
+
+#[test]
+fn primed_tnt_entity_contributes_faces_to_scene_draw() {
+    let ctx = egui::Context::default();
+    let scene = SceneTextures::build(&ctx, None);
+    let mut palette: Palette<'static, SECTIONS> = Palette::new();
+    oxglt_blocks::register(&mut palette);
+    let mut cluster = Cluster::new(palette);
+    oxglt_blocks::tnt::prime(&mut cluster, BlockPos::new(0, 0, 0));
+    let camera = Camera {
+        pos: Vec3::new(0.5, 0.5, 3.0),
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_y: 70f32.to_radians(),
+    };
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320.0, 240.0));
+    let tracked = HashSet::new();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ui| {
+            let stats = draw_world(ui.painter(), rect, &scene, &cluster, &tracked, camera);
+            assert_eq!(stats.blocks, 0);
+            assert!(stats.queued_faces > 0);
+            assert!(stats.drawn_faces > 0);
+        },
+    );
+    output.textures_delta.clear();
 }
 
 #[test]

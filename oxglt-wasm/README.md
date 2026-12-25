@@ -37,9 +37,11 @@ await init();
 
 const world = new World();
 world.fill(-4, 0, -4, 4, 0, 4, Blocks.STONE);
-world.setBlock(0, 1, 0, 'slime_block');
-world.setBlock(1, 1, 0, 'sticky_piston[facing=east]');
-world.tick(20);
+world.setBlock(0, 1, 0, 'tnt');
+world.setBlock(1, 1, 0, 'redstone_block');
+console.log(world.entities); // [{ type: 'primed_tnt', position: [0, 1, 0], fuse: 80, ... }]
+world.tick(10);
+console.log(world.entities[0].fuse); // 70
 console.log(world.getBlock(1, 1, 0));
 
 const renderer = new Renderer(); // optional: new Renderer({ resourcePack, shaderPack })
@@ -68,6 +70,7 @@ image.png; // Uint8Array (PNG file)
 | `world.fill(x0, y0, z0, x1, y1, z1, state)` | Inclusive box fill; returns the number of blocks that changed. |
 | `world.tick(ticks = 1)` | Advances the simulation (`gameTime` increments). |
 | `world.gameTime` | Number of ticks simulated so far. |
+| `world.entities` | Live entities in registration order as plain objects. Primed TNT entries have `{ type: "primed_tnt", position: [x, y, z], fuse, explosionPower, blockState }`. |
 
 ### Block states
 

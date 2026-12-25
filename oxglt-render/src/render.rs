@@ -9,7 +9,6 @@ use alloc::{
 };
 use core::cell::RefCell;
 
-use oxglt_blocks::piston::{is_moving_piston, moving::entity_at};
 use oxglt_blocks::redstone::{
     comparator::is_comparator,
     observer::is_observer,
@@ -17,6 +16,10 @@ use oxglt_blocks::redstone::{
     torch::{is_torch, torch_lit},
     wall_torch::{is_wall_torch, wall_torch_lit},
     wire::{WireState, is_wire, wire_power},
+};
+use oxglt_blocks::{
+    piston::{is_moving_piston, moving::entity_at},
+    tnt::PrimedTnt,
 };
 use oxglt_core::cluster::Cluster;
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
@@ -736,8 +739,21 @@ pub fn render_degrees<const N: usize>(
 struct DrawFace {
     face: u32,
     origin: Vec3,
+    /// Uniform scale around the block center (`1.0` for block models).
+    scale: f32,
     color: [f32; 3],
     depth: f32,
+}
+
+const BLOCK_CENTER: Vec3 = Vec3::new(0.5, 0.5, 0.5);
+
+#[inline]
+fn scale_model_corner(corner: Vec3, scale: f32) -> Vec3 {
+    if scale == 1.0 {
+        corner
+    } else {
+        BLOCK_CENTER + (corner - BLOCK_CENTER) * scale
+    }
 }
 
 const MAX_CLIP_VERTS: usize = 12;
@@ -910,6 +926,37 @@ fn render_scene<const N: usize>(
                 }
             }
         }
+    }
+
+    // Entities render independently of the block grid. The provisional
+    // entity set is just primed TNT, drawn with its TNT block model slightly
+    // shrunk to vanilla's 0.98 entity size.
+    for entity in cluster.entities() {
+        let Some(tnt) = entity.as_any().downcast_ref::<PrimedTnt>() else {
+            continue;
+        };
+        let Some(model) = scene.prepared_state(tnt.get_block_state()) else {
+            continue;
+        };
+        let pos = tnt.pos();
+        let base = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
+        queue_range_scaled(
+            opaque,
+            translucent,
+            cluster,
+            scene,
+            shader,
+            camera,
+            model.faces,
+            base,
+            Vec3::ZERO,
+            model.emissive,
+            model.translucent,
+            None,
+            pos,
+            0.98,
+            false,
+        );
     }
 
     let (r, rest) = color.as_mut_slice().split_at_mut(n);
@@ -1212,6 +1259,43 @@ fn queue_range<const N: usize>(
     wire_tint: Option<[f32; 3]>,
     pos: BlockPos,
 ) {
+    queue_range_scaled(
+        opaque,
+        translucent,
+        cluster,
+        scene,
+        shader,
+        camera,
+        range,
+        base,
+        world_offset,
+        emissive,
+        translucent_state,
+        wire_tint,
+        pos,
+        1.0,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_range_scaled<const N: usize>(
+    opaque: &mut Vec<DrawFace>,
+    translucent: &mut Vec<DrawFace>,
+    cluster: &Cluster<'_, N>,
+    scene: &Scene,
+    shader: &ShaderPack,
+    camera: Camera,
+    range: PreparedRange,
+    base: Vec3,
+    world_offset: Vec3,
+    emissive: bool,
+    translucent_state: bool,
+    wire_tint: Option<[f32; 3]>,
+    pos: BlockPos,
+    scale: f32,
+    cull: bool,
+) {
     for offset in 0..range.len {
         queue_prepared_face(
             opaque,
@@ -1227,6 +1311,8 @@ fn queue_range<const N: usize>(
             translucent_state,
             wire_tint,
             pos,
+            scale,
+            cull,
         );
     }
 }
@@ -1246,25 +1332,29 @@ fn queue_prepared_face<const N: usize>(
     translucent_state: bool,
     wire_tint: Option<[f32; 3]>,
     pos: BlockPos,
+    scale: f32,
+    cull: bool,
 ) {
     let prepared = &scene.prepared_faces[face_index as usize];
-    let neighbor_pos = pos.relative(prepared.normal_dir);
-    let neighbor_state = cluster
-        .get_block_state(neighbor_pos)
-        .unwrap_or(BlockState::AIR);
-    if is_opaque_cube(neighbor_state) {
-        if prepared.cull_dir == Some(prepared.normal_dir) {
-            return;
-        }
-        if prepared.boundary {
-            return;
+    if cull {
+        let neighbor_pos = pos.relative(prepared.normal_dir);
+        let neighbor_state = cluster
+            .get_block_state(neighbor_pos)
+            .unwrap_or(BlockState::AIR);
+        if is_opaque_cube(neighbor_state) {
+            if prepared.cull_dir == Some(prepared.normal_dir) {
+                return;
+            }
+            if prepared.boundary {
+                return;
+            }
         }
     }
 
     let origin = base + world_offset;
     let mut center = Vec3::ZERO;
     for corner in &prepared.corners {
-        center += origin + *corner;
+        center += origin + scale_model_corner(*corner, scale);
     }
     center = center * 0.25;
 
@@ -1296,6 +1386,7 @@ fn queue_prepared_face<const N: usize>(
     let draw = DrawFace {
         face: face_index,
         origin,
+        scale,
         color,
         depth,
     };
@@ -1631,7 +1722,7 @@ fn draw_face<const BLEND: bool>(
     }; MAX_CLIP_VERTS];
     for i in 0..4 {
         poly[i] = ClipVertex {
-            view: basis.to_view(face.origin + prepared.corners[i]),
+            view: basis.to_view(face.origin + scale_model_corner(prepared.corners[i], face.scale)),
             uv: prepared.uvs[i],
             color: face.color,
         };
