@@ -9,7 +9,7 @@ oxglt-core.workspace = true
 oxglt-util.workspace = true
 
 clap.workspace = true
-eframe = { version = "0.37.0", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "default_fonts",
     "wayland",
     "wgpu",
@@ -18,4 +18,4 @@ eframe = { version = "0.37.0", default-features = false, features = [
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
