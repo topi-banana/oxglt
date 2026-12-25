@@ -6,6 +6,7 @@ use eframe::egui::{self, Color32, Mesh, Painter, Pos2, Rect, Shape, Vec2, pos2};
 
 use oxglt_blocks::piston::{is_moving_piston, moving::entity_at};
 use oxglt_blocks::redstone::wire::{WireState, is_wire, wire_power};
+use oxglt_blocks::tnt::PrimedTnt;
 use oxglt_core::cluster::Cluster;
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
@@ -440,6 +441,36 @@ pub fn draw_world(
         }
     }
 
+    // Entities render independently of the block grid. The provisional entity
+    // set is just primed TNT, drawn with its TNT block model at vanilla's 0.98
+    // entity size and without block-neighbor culling.
+    for entity in cluster.entities() {
+        let Some(tnt) = entity.as_any().downcast_ref::<PrimedTnt>() else {
+            continue;
+        };
+        let state = tnt.get_block_state();
+        let Some(StateModel { model, rotation }) = textures.state_model(state) else {
+            continue;
+        };
+        let pos = tnt.pos();
+        let base = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
+        for face in textures.model_faces(&model) {
+            queue_face_scaled(
+                &mut queued,
+                face,
+                state,
+                base,
+                rotation,
+                cluster,
+                pos,
+                camera,
+                forward,
+                0.98,
+                false,
+            );
+        }
+    }
+
     queued.sort_by(|a, b| {
         b.depth
             .partial_cmp(&a.depth)
@@ -477,32 +508,65 @@ fn queue_face(
     camera: Camera,
     forward: Vec3,
 ) {
+    queue_face_scaled(
+        queued, face, state, base, rotation, cluster, pos, camera, forward, 1.0, true,
+    );
+}
+
+const BLOCK_CENTER: Vec3 = Vec3::new(0.5, 0.5, 0.5);
+
+#[inline]
+fn scale_model_corner(corner: Vec3, scale: f32) -> Vec3 {
+    if scale == 1.0 {
+        corner
+    } else {
+        BLOCK_CENTER + (corner - BLOCK_CENTER) * scale
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_face_scaled(
+    queued: &mut Vec<RawFace>,
+    face: &BakedFace,
+    state: BlockState,
+    base: Vec3,
+    rotation: super::math::ModelRotation,
+    cluster: &Cluster<'static, SECTIONS>,
+    pos: BlockPos,
+    camera: Camera,
+    forward: Vec3,
+    scale: f32,
+    cull: bool,
+) {
     let rot_normal = rotation.apply_dir(face.normal).normalized();
     let world_normal = nearest_direction(rot_normal);
-    let neighbor_pos = pos.relative(world_normal);
-    let neighbor_state = cluster
-        .get_block_state(neighbor_pos)
-        .unwrap_or(BlockState::AIR);
-    let neighbor_opaque = is_opaque_cube(neighbor_state);
+    if cull {
+        let neighbor_pos = pos.relative(world_normal);
+        let neighbor_state = cluster
+            .get_block_state(neighbor_pos)
+            .unwrap_or(BlockState::AIR);
+        let neighbor_opaque = is_opaque_cube(neighbor_state);
 
-    if neighbor_opaque {
-        let cull_dir = face
-            .cullface
-            .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
-        if cull_dir == Some(world_normal) {
-            return;
-        }
-        // Boundary fallback: any face lying on the outer block boundary is
-        // hidden by an opaque neighbor even when a pack model omitted cullface.
-        if face_on_boundary(face, rotation, world_normal) {
-            return;
+        if neighbor_opaque {
+            let cull_dir = face
+                .cullface
+                .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
+            if cull_dir == Some(world_normal) {
+                return;
+            }
+            // Boundary fallback: any face lying on the outer block boundary is
+            // hidden by an opaque neighbor even when a pack model omitted
+            // cullface.
+            if face_on_boundary(face, rotation, world_normal) {
+                return;
+            }
         }
     }
 
     let mut corners = [Vec3::ZERO; 4];
     let mut center = Vec3::ZERO;
     for (i, corner) in face.corners.iter().enumerate() {
-        let p = base + rotation.apply_point(*corner);
+        let p = base + scale_model_corner(rotation.apply_point(*corner), scale);
         corners[i] = p;
         center += p;
     }
@@ -845,7 +909,8 @@ fn item_sprite_key(kind: BlockKind) -> Option<&'static str> {
         | BlockKind::Piston
         | BlockKind::StickyPiston
         | BlockKind::Slime
-        | BlockKind::Honey => None,
+        | BlockKind::Honey
+        | BlockKind::Tnt => None,
     }
 }
 

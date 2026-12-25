@@ -62,6 +62,25 @@ fn torch_inverter_settles_off() {
 }
 
 #[test]
+fn tnt_entity_settles_and_explodes() {
+    let mut app = app();
+    let tnt_pos = BlockPos::new(0, 1, 0);
+    app.cluster
+        .set_block(tnt_pos, oxglt_blocks::tnt::TNT_STATE, 3);
+    app.cluster.set_block(
+        BlockPos::new(1, 1, 0),
+        oxglt_blocks::redstone::redstone_block::REDSTONE_BLOCK_STATE,
+        3,
+    );
+    assert_eq!(state_at(&app, 0, 1, 0), BlockState::AIR);
+    assert_eq!(app.cluster.entity_count(), 1);
+
+    app.settle();
+    assert_eq!(app.cluster.entity_count(), 0);
+    assert_eq!(state_at(&app, 0, 1, 0), BlockState::AIR);
+}
+
+#[test]
 fn wire_line_decays_from_torch() {
     let mut app = app();
     app.selected = BlockKind::Torch;

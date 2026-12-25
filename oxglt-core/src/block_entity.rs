@@ -33,15 +33,6 @@ pub trait BlockEntity<const N: usize> {
         true
     }
 
-    /// Whether this entry is a real block entity (`LevelChunk#getBlockEntity`),
-    /// as opposed to a non-block entity stored in the same ticking list by this
-    /// engine (such as `PrimedTnt`). Real block entities replace one another at
-    /// a position and are removed by `remove_block_entity`; non-block entities
-    /// coexist with block entities at the same position.
-    fn is_block_entity(&self) -> bool {
-        true
-    }
-
     /// Supports vanilla's `instanceof` checks on block entities (e.g.
     /// `level.getBlockEntity(pos) instanceof PistonMovingBlockEntity`):
     /// implementors return `self`, callers downcast to the concrete type.

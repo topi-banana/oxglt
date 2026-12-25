@@ -25,6 +25,7 @@ use oxglt_blocks::redstone::{
     torch::torch_state,
     wall_torch::wall_torch_state,
 };
+use oxglt_blocks::tnt::tnt_state;
 use oxglt_core::{block::CanSurviveArgs, cluster::Cluster};
 use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
@@ -526,6 +527,7 @@ impl DemoApp {
             Key::Y => self.select_slot(10),
             Key::U => self.select_slot(11),
             Key::I => self.select_slot(12),
+            Key::J => self.select_slot(13),
             Key::Space => {
                 let now = Instant::now();
                 if let Some(last) = self.last_space_press
@@ -910,6 +912,7 @@ impl DemoApp {
             }
             BlockKind::Slime => (SLIME, BlockKind::Slime),
             BlockKind::Honey => (HONEY, BlockKind::Honey),
+            BlockKind::Tnt => (tnt_state(false), BlockKind::Tnt),
         };
 
         // Vanilla placement context checks orientation and support before the
@@ -1033,6 +1036,7 @@ impl DemoApp {
         let mut count = 0;
         while (self.cluster.pending_block_ticks() > 0
             || self.cluster.pending_block_events() > 0
+            || self.cluster.entity_count() > 0
             || self.cluster.block_entity_count() > 0)
             && count < MAX_SETTLE_TICKS
         {
@@ -1042,6 +1046,7 @@ impl DemoApp {
         let pending = self.cluster.pending_block_ticks();
         if pending == 0
             && self.cluster.pending_block_events() == 0
+            && self.cluster.entity_count() == 0
             && self.cluster.block_entity_count() == 0
         {
             self.log(format!("settled after {count} ticks"));

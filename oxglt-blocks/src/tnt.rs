@@ -13,8 +13,8 @@ use oxglt_core::{
         Block, ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, PushReaction,
         UPDATE_CLIENTS, UPDATE_NEIGHBORS,
     },
-    block_entity::{BlockEntity, BlockEntityTickArgs},
     cluster::Cluster,
+    entity::{Entity, EntityTickArgs},
 };
 use oxglt_util::{blockstate::BlockState, pos::BlockPos};
 
@@ -110,11 +110,9 @@ pub fn register<const N: usize>(palette: &mut oxglt_core::palette::Palette<'_, N
 }
 
 /// `TntBlock#prime(Level, BlockPos)`: spawn a primed TNT entity at the block.
-/// The engine has no separate entity registry, so the primed TNT lives in the
-/// cluster's ticking block-entity list even after the block turns to air.
 pub fn prime<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos) -> bool {
     let tnt = PrimedTnt::new(pos);
-    cluster.add_block_entity(Box::new(tnt));
+    cluster.add_entity(Box::new(tnt));
     true
 }
 
@@ -163,7 +161,7 @@ pub fn on_destroyed_by_explosion_with_roll<const N: usize>(
     let fuse = (roll % (DEFAULT_FUSE / 4)) + DEFAULT_FUSE / 8;
     let mut tnt = PrimedTnt::new(pos);
     tnt.set_fuse(fuse);
-    cluster.add_block_entity(Box::new(tnt));
+    cluster.add_entity(Box::new(tnt));
     true
 }
 
@@ -433,7 +431,7 @@ impl PrimedTnt {
     }
 }
 
-impl<const N: usize> BlockEntity<N> for PrimedTnt {
+impl<const N: usize> Entity<N> for PrimedTnt {
     fn pos(&self) -> BlockPos {
         self.pos
     }
@@ -454,24 +452,11 @@ impl<const N: usize> BlockEntity<N> for PrimedTnt {
         self
     }
 
-    /// A primed TNT entity outlives the TNT block (which is removed when the
-    /// entity spawns), so it must not be invalidated by the air state.
-    fn is_valid_block_state(&self, _state: BlockState) -> bool {
-        true
-    }
-
-    /// `PrimedTnt` is a regular entity in vanilla, not a block entity. It uses
-    /// the cluster's ticking list because there is no entity registry, but it
-    /// must coexist with a block entity (e.g. a moving piston) at the same
-    /// position.
-    fn is_block_entity(&self) -> bool {
-        false
-    }
-
-    fn tick(&mut self, args: BlockEntityTickArgs<'_, '_, N>) {
+    fn tick(&mut self, args: EntityTickArgs<'_, '_, N>) {
         let fuse = self.fuse - 1;
         self.fuse = fuse;
         if fuse <= 0 {
+            args.cluster.remove_entity(self.pos);
             self.removed = true;
             explode_at(args.cluster, self.pos, self.explosion_power);
         }
@@ -543,10 +528,10 @@ mod tests {
         c.set_block(pos(0, 0, 0), SOLID, 3);
         c.set_block(pos(0, 1, 0), TNT_DEFAULT_STATE, 3);
         assert!(is_tnt(c.get_block_state(pos(0, 1, 0)).unwrap()));
-        assert_eq!(c.block_entity_count(), 0);
+        assert_eq!(c.entity_count(), 0);
         c.set_block(pos(1, 1, 0), REDSTONE_BLOCK_STATE, 3);
         assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
-        assert_eq!(c.block_entity_count(), 1);
+        assert_eq!(c.entity_count(), 1);
         assert_eq!(primed_tnt_at(&c, pos(0, 1, 0)).unwrap().get_fuse(), 80);
     }
 
@@ -557,7 +542,7 @@ mod tests {
         c.set_block(pos(1, 1, 0), REDSTONE_BLOCK_STATE, 3);
         c.set_block(pos(0, 1, 0), TNT_DEFAULT_STATE, 3);
         assert_eq!(c.get_block_state(pos(0, 1, 0)), Some(BlockState::AIR));
-        assert_eq!(c.block_entity_count(), 1);
+        assert_eq!(c.entity_count(), 1);
     }
 
     #[test]
@@ -575,7 +560,7 @@ mod tests {
         }
         c.tick();
         assert!(primed_tnt_at(&c, pos(0, 1, 0)).is_none());
-        assert_eq!(c.block_entity_count(), 0);
+        assert_eq!(c.entity_count(), 0);
     }
 
     #[test]
@@ -627,12 +612,12 @@ mod tests {
         let state = tnt_state(true);
         c.set_block(pos(0, 0, 0), state, 3);
         player_will_destroy(&mut c, pos(0, 0, 0), state, false);
-        assert_eq!(c.block_entity_count(), 1);
+        assert_eq!(c.entity_count(), 1);
 
         let mut c = cluster();
         c.set_block(pos(0, 0, 0), state, 3);
         player_will_destroy(&mut c, pos(0, 0, 0), state, true);
-        assert_eq!(c.block_entity_count(), 0);
+        assert_eq!(c.entity_count(), 0);
     }
 
     #[test]

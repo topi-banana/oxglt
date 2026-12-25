@@ -110,5 +110,6 @@ recorded in `ShaderPack::warnings`. Individual settings can be overridden with
 * Sky gradient, sun/moon disks, optional simple clouds, distance fog.
 * Built-in state decoding for redstone wire (including multipart/power
   overlays), torches, repeaters, comparators, observers, pistons, moving
-  piston block entities, slime and honey blocks.
+  piston block entities, slime and honey blocks, plus entity rendering for
+  primed TNT (using the TNT model at vanilla's 0.98 entity scale).
 * Deterministic output: rendering uses no threads, randomness or global state.
