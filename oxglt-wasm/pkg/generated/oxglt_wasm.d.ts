@@ -81,6 +81,13 @@ export class World {
      * Advances the simulation by `ticks` game ticks.
      */
     tick(ticks: number): void;
+    /**
+     * Live entities as plain JavaScript objects in registration order.
+     *
+     * Primed TNT is reported as
+     * `{ type: "primed_tnt", position: [x, y, z], fuse, explosionPower, blockState }`.
+     */
+    readonly entities: Array<any>;
     readonly gameTime: number;
 }
 
@@ -108,6 +115,7 @@ export interface InitOutput {
     readonly renderer_shader_name: (a: number) => [number, number];
     readonly renderer_warnings: (a: number) => [number, number];
     readonly start: () => void;
+    readonly world_entities: (a: number) => any;
     readonly world_fill: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly world_game_time: (a: number) => number;
     readonly world_get_block: (a: number, b: number, c: number, d: number) => [number, number];
@@ -115,9 +123,11 @@ export interface InitOutput {
     readonly world_set_block: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly world_tick: (a: number, b: number) => void;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;

@@ -3,6 +3,7 @@ import flyingMachine from './examples/flying-machine.js?raw';
 import minimal from './examples/minimal.js?raw';
 import redstoneLine from './examples/redstone-line.js?raw';
 import slimePusher from './examples/slime-pusher.js?raw';
+import tntEntity from './examples/tnt-entity.js?raw';
 
 export interface Example {
   id: string;
@@ -35,6 +36,12 @@ export const examples: Example[] = [
     title: 'Block gallery',
     description: 'Every block type the renderer knows, laid out on one platform.',
     code: blockGallery,
+  },
+  {
+    id: 'tnt-entity',
+    title: 'Primed TNT entity',
+    description: 'Prime TNT with redstone and inspect the live entity objects with console.log.',
+    code: tntEntity,
   },
   {
     id: 'minimal',

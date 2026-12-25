@@ -18,6 +18,20 @@ export interface LookAtCamera {
   fov: number;
 }
 
+/** A live entity snapshot returned by `world.entities`. */
+export interface WorldEntity {
+  /** Entity type, e.g. `"primed_tnt"`. */
+  type: string;
+  /** Block position `[x, y, z]`. */
+  position: [number, number, number];
+  /** Remaining fuse in ticks (primed TNT only). */
+  fuse?: number;
+  /** Explosion power (primed TNT only). */
+  explosionPower?: number;
+  /** Block state used for rendering (primed TNT only). */
+  blockState?: string;
+}
+
 export interface RendererOptions {
   /** Resource pack `.zip` or Minecraft client `.jar` bytes. */
   resourcePack?: Uint8Array | ArrayBuffer | ArrayBufferView;
@@ -91,6 +105,8 @@ export class World {
   ): number;
   tick(ticks?: number): void;
   readonly gameTime: number;
+  /** Live entities in registration order as plain objects. */
+  readonly entities: WorldEntity[];
   dispose(): void;
 }
 
