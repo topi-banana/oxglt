@@ -6,7 +6,7 @@ use oxglt_core::{
     cluster::Cluster,
     palette::Palette,
 };
-use oxglt_util::{blockstate::BlockState, pos::BlockPos};
+use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
 
 use crate::{
     Camera, ShaderSettings,
@@ -383,6 +383,63 @@ fn translucent_blocks_render() {
     assert!(
         center[1] > center[0],
         "slime should be green-ish: {center:?}"
+    );
+}
+
+#[test]
+fn builtin_piston_models_match_vanilla_face_uv_rotations() {
+    let raw = crate::model::resolve_model(None, "block/piston").expect("piston model");
+    let body = &raw.elements.as_ref().expect("elements")[0];
+    let face = |dir| {
+        body.faces
+            .iter()
+            .find(|(d, _)| *d == dir)
+            .map(|(_, f)| f)
+            .expect("face")
+    };
+    assert_eq!(face(Direction::Down).rotation, 180);
+    assert_eq!(face(Direction::Up).rotation, 0);
+    assert_eq!(face(Direction::East).rotation, 90);
+    assert_eq!(face(Direction::West).rotation, 270);
+    assert_eq!(face(Direction::North).texture, "#platform");
+    assert_eq!(face(Direction::South).texture, "#bottom");
+
+    let baked = crate::model::bake_model(&raw);
+    let east = baked
+        .iter()
+        .find(|f| f.normal == crate::math::direction_vec(Direction::East))
+        .expect("east face");
+    // 90 degrees clockwise: TL <- old BL, TR <- old TL, BR <- old TR, BL <- old BR.
+    assert_eq!(east.uvs, [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
+
+    let extended =
+        crate::model::resolve_model(None, "block/piston_extended").expect("extended piston model");
+    let extended_body = &extended.elements.as_ref().expect("elements")[0];
+    let extended_side = extended_body
+        .faces
+        .iter()
+        .find(|(d, _)| *d == Direction::East)
+        .map(|(_, f)| f)
+        .expect("east face");
+    assert_eq!(extended_side.uv, [0.0, 4.0, 16.0, 16.0]);
+    assert_eq!(extended_side.rotation, 90);
+
+    let head = crate::model::resolve_model(None, "block/piston_head").expect("piston head model");
+    let elements = head.elements.as_ref().expect("elements");
+    let plate_side = elements[0]
+        .faces
+        .iter()
+        .find(|(d, _)| *d == Direction::West)
+        .map(|(_, f)| f)
+        .expect("west face");
+    assert_eq!(plate_side.uv, [0.0, 0.0, 16.0, 4.0]);
+    assert_eq!(plate_side.rotation, 270);
+
+    let short_head = crate::model::resolve_model(None, "block/piston_head_short")
+        .expect("short piston head model");
+    assert_eq!(
+        short_head.elements.as_ref().expect("elements")[1].to,
+        [10.0, 10.0, 16.0]
     );
 }
 
