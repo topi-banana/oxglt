@@ -104,7 +104,7 @@ pub struct StateModel {
 
 // -- Blockstate files -------------------------------------------------------
 
-const BLOCKSTATE_IDS: [&str; 18] = [
+const BLOCKSTATE_IDS: [&str; 19] = [
     "stone",
     "oak_planks",
     "bricks",
