@@ -23,6 +23,43 @@ impl<const N: usize> Block<N> for BlockB {
     }
 }
 
+static MULTI_STATE_SEEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+struct MultiStateBlock;
+
+impl<const N: usize> Block<N> for MultiStateBlock {
+    fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_, '_, N>) {
+        MULTI_STATE_SEEN.store(args.state.raw() as usize, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn scheduled_ticks_are_keyed_by_block_type_not_block_state() {
+    MULTI_STATE_SEEN.store(usize::MAX, Ordering::Relaxed);
+    let mut palette = Palette::new();
+    let state_a = BlockState::new(3);
+    let state_b = BlockState::new(4);
+    palette.register(state_a, &MultiStateBlock);
+    palette.register(state_b, &MultiStateBlock);
+    let mut cluster = Cluster::<24>::new(palette);
+
+    let pos = BlockPos::new(0, 0, 0);
+    // Vanilla's `LevelTicks` keys block ticks by block type. A tick scheduled
+    // under one state stays pending and is visible under another state of the
+    // same block type (and scheduling it again is a no-op).
+    cluster.set_block_state(pos, state_b).unwrap();
+    cluster.schedule_block_tick_normal(pos, state_a, 1);
+    assert!(cluster.has_scheduled_block_tick(pos, state_a));
+    assert!(cluster.has_scheduled_block_tick(pos, state_b));
+    cluster.schedule_block_tick_normal(pos, state_b, 1);
+    assert_eq!(cluster.pending_block_ticks(), 1);
+
+    cluster.tick();
+    assert_eq!(MULTI_STATE_SEEN.load(Ordering::Relaxed), 4);
+    assert!(!cluster.has_scheduled_block_tick(pos, state_a));
+    assert!(!cluster.has_scheduled_block_tick(pos, state_b));
+}
+
 #[test]
 fn dispatches_due_block_ticks_and_drops_stale_ones() {
     BLOCK_A_CALLS.store(0, Ordering::Relaxed);

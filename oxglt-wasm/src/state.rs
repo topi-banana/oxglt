@@ -34,7 +34,7 @@ use oxglt_blocks::{
     },
     tnt::{is_tnt, tnt_state, tnt_unstable},
 };
-use oxglt_render::blocks::{BRICKS, OAK_PLANKS, STONE};
+use oxglt_render::blocks::{BRICKS, OAK_PLANKS, STONE, TINTED_GLASS};
 use oxglt_util::{blockstate::BlockState, direction::Direction};
 
 type Props = BTreeMap<String, String>;
@@ -92,6 +92,10 @@ pub(crate) fn parse_block_state(input: &str) -> Result<BlockState, String> {
         "bricks" | "brick" => {
             finish(name, props)?;
             BRICKS
+        }
+        "tinted_glass" => {
+            finish(name, props)?;
+            TINTED_GLASS
         }
         "slime_block" | "slime" => {
             finish(name, props)?;
@@ -198,7 +202,7 @@ pub(crate) fn parse_block_state(input: &str) -> Result<BlockState, String> {
         }
         other => {
             return Err(format!(
-                "unknown block '{other}' (expected stone, oak_planks, bricks, slime_block, honey_block, redstone_block, redstone_wire, redstone_torch, redstone_wall_torch, repeater, comparator, observer, piston, sticky_piston, piston_head, moving_piston, note_block, tnt or air)"
+                "unknown block '{other}' (expected stone, oak_planks, bricks, tinted_glass, slime_block, honey_block, redstone_block, redstone_wire, redstone_torch, redstone_wall_torch, repeater, comparator, observer, piston, sticky_piston, piston_head, moving_piston, note_block, tnt or air)"
             ));
         }
     };
@@ -400,6 +404,9 @@ pub(crate) fn format_block_state(state: BlockState) -> String {
     if state == BRICKS {
         return "bricks".to_string();
     }
+    if state == TINTED_GLASS {
+        return "tinted_glass".to_string();
+    }
     if state == SLIME {
         return "slime_block".to_string();
     }
@@ -532,6 +539,7 @@ mod tests {
             "stone",
             "oak_planks",
             "bricks",
+            "tinted_glass",
             "slime_block",
             "honey_block",
             "redstone_block",

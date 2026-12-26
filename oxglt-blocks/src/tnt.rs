@@ -500,10 +500,17 @@ mod tests {
     }
     const SOLID: BlockState = BlockState::new(2000);
 
+    /// Tinted glass stand-in: pushable, not a redstone conductor
+    /// (`Blocks.TINTED_GLASS` uses `isRedstoneConductor(Blocks::never)`).
+    struct TintedGlass;
+    impl<const N: usize> Block<N> for TintedGlass {}
+    const TINTED_GLASS: BlockState = BlockState::new(2003);
+
     fn cluster() -> Cluster<'static, 4> {
         let mut palette = Palette::new();
         crate::register(&mut palette);
         palette.register(SOLID, &Solid);
+        palette.register(TINTED_GLASS, &TintedGlass);
         Cluster::new(palette)
     }
 
@@ -673,6 +680,110 @@ mod tests {
             c.get_block_state(pos(1, y, 0)),
             Some(observer_state(Direction::North, false))
         );
+        assert!(primed_tnt_at(&c, pos(-1, y, 0)).is_some());
+    }
+
+    #[test]
+    fn tnt_duper_with_observer_slime_chain_primes_entity_and_restores_blocks() {
+        use crate::{
+            piston::{SLIME, piston_state},
+            redstone::observer::observer_state,
+        };
+        use oxglt_util::direction::Direction;
+        let y = 2;
+        let mut c = cluster();
+        // Compact slime TNT duper with three observers, a sticky piston
+        // driven observer chain, and a non-conducting tinted glass spacer.
+        c.set_block(pos(0, y, 0), TNT_DEFAULT_STATE, 3);
+        c.set_block(pos(0, y + 1, 1), observer_state(Direction::South, false), 3);
+        c.set_block(pos(0, y - 1, -1), observer_state(Direction::East, false), 3);
+        c.set_block(
+            pos(-1, y - 1, -1),
+            observer_state(Direction::Down, false),
+            3,
+        );
+        c.set_block(pos(1, y - 1, -1), TINTED_GLASS, 3);
+        for (x, dy, z) in [
+            (0, 0, 1),
+            (-1, 1, 0),
+            (-1, 1, 1),
+            (1, -1, 0),
+            (1, -1, 1),
+            (-1, 0, 1),
+            (0, -1, 1),
+        ] {
+            c.set_block(pos(x, y + dy, z), SLIME, 3);
+        }
+        c.set_block(pos(-1, y, -1), SOLID, 3);
+        c.set_block(pos(-2, y, -1), SOLID, 3);
+        c.set_block(
+            pos(2, y - 1, 0),
+            piston_state(Direction::West, false, false),
+            3,
+        );
+        c.set_block(
+            pos(-3, y - 1, -1),
+            piston_state(Direction::East, false, true),
+            3,
+        );
+        c.set_block(pos(-3, y, -1), piston_state(Direction::Up, false, false), 3);
+        c.set_block(
+            pos(-1, y - 1, 0),
+            piston_state(Direction::East, false, false),
+            3,
+        );
+
+        // Activation pulse for the west-facing normal piston. The power source
+        // sits behind it at (3,y-1,0), away from the slime cluster.
+        c.set_block(pos(3, y - 1, 0), REDSTONE_BLOCK_STATE, 3);
+        c.tick();
+        c.set_block(pos(3, y - 1, 0), BlockState::AIR, 3);
+        for _ in 0..12 {
+            c.tick();
+        }
+
+        assert_eq!(c.get_block_state(pos(-1, y, 0)), Some(BlockState::AIR));
+        assert_eq!(c.get_block_state(pos(0, y, 0)), Some(TNT_DEFAULT_STATE));
+        assert_eq!(
+            c.get_block_state(pos(0, y + 1, 1)),
+            Some(observer_state(Direction::South, false))
+        );
+        assert_eq!(
+            c.get_block_state(pos(0, y - 1, -1)),
+            Some(observer_state(Direction::East, false))
+        );
+        assert_eq!(
+            c.get_block_state(pos(-1, y - 1, -1)),
+            Some(observer_state(Direction::Down, false))
+        );
+        assert_eq!(c.get_block_state(pos(1, y - 1, -1)), Some(TINTED_GLASS));
+        assert_eq!(
+            c.get_block_state(pos(2, y - 1, 0)),
+            Some(piston_state(Direction::West, false, false))
+        );
+        assert_eq!(
+            c.get_block_state(pos(-3, y - 1, -1)),
+            Some(piston_state(Direction::East, false, true))
+        );
+        assert_eq!(
+            c.get_block_state(pos(-3, y, -1)),
+            Some(piston_state(Direction::Up, false, false))
+        );
+        assert_eq!(
+            c.get_block_state(pos(-1, y - 1, 0)),
+            Some(piston_state(Direction::East, false, false))
+        );
+        for (x, dy, z) in [
+            (0, 0, 1),
+            (-1, 1, 0),
+            (-1, 1, 1),
+            (1, -1, 0),
+            (1, -1, 1),
+            (-1, 0, 1),
+            (0, -1, 1),
+        ] {
+            assert_eq!(c.get_block_state(pos(x, y + dy, z)), Some(SLIME));
+        }
         assert!(primed_tnt_at(&c, pos(-1, y, 0)).is_some());
     }
 }

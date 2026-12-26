@@ -119,6 +119,16 @@ impl<const N: usize> LoadedChunk<N> {
     }
 }
 
+/// Identity of a block implementation for scheduled-tick deduplication.
+/// Vanilla keys block ticks by `(BlockPos, Block)` rather than by the full
+/// `BlockState`, so a pending tick survives state changes (and even a
+/// different block state at the same position sharing the same block type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BlockTypeKey {
+    Registered(usize),
+    Unregistered(u16),
+}
+
 /// `BlockEventData`: a block event queued through `Level#blockEvent` and run
 /// by `ServerLevel#runBlockEvents` on a later tick. `block` is the state the
 /// event was queued with; dispatch only checks the block type, like
@@ -134,7 +144,7 @@ struct BlockEventData {
 pub struct Cluster<'block, const N: usize> {
     palette: Palette<'block, N>,
     chunks: BTreeMap<ChunkPos, LoadedChunk<N>>,
-    block_ticks: TickScheduler<BlockState>,
+    block_ticks: TickScheduler<BlockState, BlockTypeKey>,
     /// `ServerLevelData#getGameTime`, advanced once per tick.
     game_time: u64,
     /// Current depth of the neighbor-update recursion (`NeighborUpdater`).
@@ -933,8 +943,16 @@ impl<'block, const N: usize> Cluster<'block, N> {
         ticks_after: usize,
         priority: TickPriority,
     ) {
+        let key = self.block_type_key(block_state);
         self.block_ticks
-            .schedule(ticks_after, priority, pos, block_state);
+            .schedule_keyed(ticks_after, priority, pos, key, block_state);
+    }
+
+    fn block_type_key(&self, block_state: BlockState) -> BlockTypeKey {
+        match self.palette.block_type_id(block_state) {
+            Some(id) => BlockTypeKey::Registered(id),
+            None => BlockTypeKey::Unregistered(block_state.raw()),
+        }
     }
 
     pub fn schedule_block_tick_normal(
@@ -946,14 +964,19 @@ impl<'block, const N: usize> Cluster<'block, N> {
         self.schedule_block_tick(pos, block_state, ticks_after, TickPriority::Normal);
     }
 
-    /// `LevelTicks#willTickThisTick`.
+    /// `LevelTicks#willTickThisTick`: whether a tick for the block type of
+    /// `block_state` at `pos` is due to run on the current tick.
     pub fn will_tick_this_tick(&self, pos: BlockPos, block_state: BlockState) -> bool {
-        self.block_ticks.will_tick_this_tick(pos, &block_state)
+        let key = self.block_type_key(block_state);
+        self.block_ticks.will_tick_keyed(pos, &key)
     }
 
-    /// Whether a block tick for `block_state` at `pos` is still pending.
+    /// Whether a block tick for the block type of `block_state` at `pos` is
+    /// still pending. Like vanilla's `LevelTicks#hasScheduledTick(pos, block)`,
+    /// the key is the block implementation, not the full block state.
     pub fn has_scheduled_block_tick(&self, pos: BlockPos, block_state: BlockState) -> bool {
-        self.block_ticks.has_scheduled_tick(pos, &block_state)
+        let key = self.block_type_key(block_state);
+        self.block_ticks.has_scheduled_keyed(pos, &key)
     }
 
     /// Number of pending block ticks across all positions.

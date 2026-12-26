@@ -43,7 +43,7 @@ use oxglt_util::{blockstate::BlockState, direction::Direction};
 use serde_json::Value;
 
 use crate::{
-    blocks::{BRICKS, OAK_PLANKS, STONE, is_solid_state, solid_model_name},
+    blocks::{BRICKS, OAK_PLANKS, STONE, TINTED_GLASS, is_solid_state, solid_model_name},
     pack::ResourcePack,
 };
 
@@ -103,10 +103,11 @@ pub struct StateModel {
 
 // -- Blockstate files -------------------------------------------------------
 
-const BLOCKSTATE_IDS: [&str; 17] = [
+const BLOCKSTATE_IDS: [&str; 18] = [
     "stone",
     "oak_planks",
     "bricks",
+    "tinted_glass",
     "redstone_torch",
     "redstone_wall_torch",
     "repeater",
@@ -565,7 +566,7 @@ fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(Strin
 /// Every non-wire block state the demo can render. Used to pre-bake each
 /// resolved model (including pack blockstate models).
 pub fn renderable_states() -> Vec<BlockState> {
-    let mut states = vec![STONE, OAK_PLANKS, BRICKS];
+    let mut states = vec![STONE, OAK_PLANKS, BRICKS, TINTED_GLASS];
     for lit in [false, true] {
         states.push(torch_state(lit));
         for facing in Direction::HORIZONTAL {
@@ -1590,6 +1591,7 @@ fn builtin_raw_model(name: &str) -> Option<RawModel> {
         "block/stone" => Some(cube_all_model("minecraft:block/stone")),
         "block/oak_planks" => Some(cube_all_model("minecraft:block/oak_planks")),
         "block/bricks" => Some(cube_all_model("minecraft:block/bricks")),
+        "block/tinted_glass" => Some(cube_all_model("minecraft:block/tinted_glass")),
         "block/observer" => Some(observer_model(false)),
         "block/observer_on" => Some(observer_model(true)),
         "block/template_torch" => Some(template_torch()),

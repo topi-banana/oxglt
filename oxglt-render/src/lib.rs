@@ -42,7 +42,7 @@ pub mod render;
 pub mod shader;
 pub mod texture;
 
-pub use blocks::{BRICKS, OAK_PLANKS, STONE};
+pub use blocks::{BRICKS, OAK_PLANKS, STONE, TINTED_GLASS};
 pub use math::{Camera, ModelRotation, Vec3};
 pub use pack::{PackError, ResourcePack, TextureImage, decode_png};
 pub use render::{

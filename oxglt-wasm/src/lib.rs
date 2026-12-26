@@ -14,7 +14,7 @@ use oxglt_core::{
 };
 use oxglt_render::{
     Camera, Renderer as CpuRenderer, ResourcePack, ShaderPack, TextureImage, Vec3,
-    blocks::{BRICKS, OAK_PLANKS, STONE},
+    blocks::{BRICKS, OAK_PLANKS, STONE, TINTED_GLASS},
 };
 use oxglt_util::{blockstate::BlockState, pos::BlockPos};
 use wasm_bindgen::prelude::*;
@@ -44,12 +44,21 @@ impl<const N: usize> Block<N> for SolidBlock {
 
 static SOLID_BLOCK: SolidBlock = SolidBlock;
 
+/// Pushable, non-redstone-conducting full cube standing in for tinted glass
+/// (`Blocks.TINTED_GLASS` uses `isRedstoneConductor(Blocks::never)`).
+struct TintedGlassBlock;
+
+impl<const N: usize> Block<N> for TintedGlassBlock {}
+
+static TINTED_GLASS_BLOCK: TintedGlassBlock = TintedGlassBlock;
+
 fn palette() -> Palette<'static, SECTIONS> {
     let mut palette = Palette::new();
     oxglt_blocks::register(&mut palette);
     for state in [STONE, OAK_PLANKS, BRICKS] {
         palette.register(state, &SOLID_BLOCK);
     }
+    palette.register(TINTED_GLASS, &TINTED_GLASS_BLOCK);
     palette
 }
 
@@ -489,6 +498,75 @@ mod tests {
         assert_eq!(
             world.get_block(1, y, 0),
             "observer[facing=north,powered=false]"
+        );
+        assert!(
+            oxglt_blocks::tnt::primed_tnt_at(&world.cluster, BlockPos::new(-1, y, 0)).is_some()
+        );
+    }
+
+    #[test]
+    fn tnt_duper_with_observer_slime_chain_primes_tnt() {
+        let y = 2;
+        let mut world = World::new();
+        for (x, y, z, state) in [
+            (0, y, 0, "tnt"),
+            (0, y + 1, 1, "observer[facing=south]"),
+            (0, y - 1, -1, "observer[facing=east]"),
+            (-1, y - 1, -1, "observer[facing=down]"),
+            (1, y - 1, -1, "tinted_glass"),
+            (0, y, 1, "slime_block"),
+            (-1, y + 1, 0, "slime_block"),
+            (-1, y + 1, 1, "slime_block"),
+            (1, y - 1, 0, "slime_block"),
+            (1, y - 1, 1, "slime_block"),
+            (-1, y, 1, "slime_block"),
+            (0, y - 1, 1, "slime_block"),
+            (-1, y, -1, "stone"),
+            (-2, y, -1, "stone"),
+            (2, y - 1, 0, "piston[facing=west]"),
+            (-3, y - 1, -1, "sticky_piston[facing=east]"),
+            (-3, y, -1, "piston[facing=up]"),
+            (-1, y - 1, 0, "piston[facing=east]"),
+        ] {
+            world.try_set_block(x, y, z, state).unwrap();
+        }
+
+        // Activation pulse behind the west-facing normal piston.
+        world.try_set_block(3, y - 1, 0, "redstone_block").unwrap();
+        world.tick(1);
+        world.try_set_block(3, y - 1, 0, "air").unwrap();
+        world.tick(12);
+
+        assert_eq!(world.get_block(-1, y, 0), "air");
+        assert_eq!(world.get_block(0, y, 0), "tnt[unstable=false]");
+        assert_eq!(
+            world.get_block(0, y + 1, 1),
+            "observer[facing=south,powered=false]"
+        );
+        assert_eq!(
+            world.get_block(0, y - 1, -1),
+            "observer[facing=east,powered=false]"
+        );
+        assert_eq!(
+            world.get_block(-1, y - 1, -1),
+            "observer[facing=down,powered=false]"
+        );
+        assert_eq!(world.get_block(1, y - 1, -1), "tinted_glass");
+        assert_eq!(
+            world.get_block(2, y - 1, 0),
+            "piston[facing=west,extended=false]"
+        );
+        assert_eq!(
+            world.get_block(-3, y - 1, -1),
+            "sticky_piston[facing=east,extended=false]"
+        );
+        assert_eq!(
+            world.get_block(-3, y, -1),
+            "piston[facing=up,extended=false]"
+        );
+        assert_eq!(
+            world.get_block(-1, y - 1, 0),
+            "piston[facing=east,extended=false]"
         );
         assert!(
             oxglt_blocks::tnt::primed_tnt_at(&world.cluster, BlockPos::new(-1, y, 0)).is_some()
