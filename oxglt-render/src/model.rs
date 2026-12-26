@@ -30,6 +30,7 @@ use oxglt_blocks::redstone::{
         is_comparator,
     },
     observer::{is_observer, observer_facing, observer_powered, observer_state},
+    redstone_block::{is_redstone_block, redstone_block_state},
     repeater::{
         is_repeater, repeater_delay, repeater_facing, repeater_locked, repeater_powered,
         repeater_state,
@@ -113,6 +114,7 @@ const BLOCKSTATE_IDS: [&str; 18] = [
     "repeater",
     "comparator",
     "observer",
+    "redstone_block",
     "redstone_wire",
     "piston",
     "sticky_piston",
@@ -414,6 +416,9 @@ fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(Strin
     if is_solid_state(state) {
         return Some((solid_model_name(state), Vec::new()));
     }
+    if is_redstone_block(state) {
+        return Some(("redstone_block", Vec::new()));
+    }
     if is_torch(state) {
         return Some((
             "redstone_torch",
@@ -614,6 +619,7 @@ pub fn renderable_states() -> Vec<BlockState> {
     }
     states.push(tnt_state(false));
     states.push(tnt_state(true));
+    states.push(redstone_block_state());
     states
 }
 
@@ -1676,6 +1682,7 @@ fn builtin_raw_model(name: &str) -> Option<RawModel> {
         "block/slime_block" => Some(cube_all_model("minecraft:block/slime_block")),
         "block/honey_block" => Some(honey_block_model()),
         "block/note_block" => Some(cube_all_model("minecraft:block/note_block")),
+        "block/redstone_block" => Some(cube_all_model("minecraft:block/redstone_block")),
         "block/tnt" => Some(tnt_model()),
         "block/redstone_dust_dot" => Some(wire_dot_model()),
         "block/redstone_dust_side" => Some(wire_side_model(false)),
@@ -1854,6 +1861,7 @@ pub fn required_model_names() -> Vec<String> {
         "block/slime_block".to_string(),
         "block/honey_block".to_string(),
         "block/note_block".to_string(),
+        "block/redstone_block".to_string(),
         "block/tnt".to_string(),
     ];
     for delay in 1..=4 {
@@ -1885,7 +1893,8 @@ pub(crate) fn is_known_state(state: BlockState) -> bool {
             || state == SLIME
             || state == HONEY
             || is_note_block(state)
-            || is_tnt(state))
+            || is_tnt(state)
+            || is_redstone_block(state))
 }
 
 /// Model name and block-state rotation for a block state. Returns `None` for
@@ -1894,6 +1903,12 @@ pub fn state_model(state: BlockState) -> Option<StateModel> {
     if is_solid_state(state) {
         return Some(StateModel {
             model: format!("block/{}", solid_model_name(state)),
+            rotation: ModelRotation::NONE,
+        });
+    }
+    if is_redstone_block(state) {
+        return Some(StateModel {
+            model: "block/redstone_block".to_string(),
             rotation: ModelRotation::NONE,
         });
     }
