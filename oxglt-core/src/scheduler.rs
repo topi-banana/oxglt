@@ -18,11 +18,12 @@ pub enum TickPriority {
 /// larger delays fall back to `far` until they come within range.
 const RING_SIZE: usize = 1024;
 
-struct Scheduled<T> {
+struct Scheduled<T, K> {
     priority: TickPriority,
     sub_tick_order: u64,
     trigger_tick: u64,
     pos: BlockPos,
+    key: K,
     value: T,
 }
 
@@ -35,31 +36,31 @@ struct Scheduled<T> {
 /// actually due. Delays beyond the ring are kept in `far` and promoted into the
 /// ring as they come within range; ticks left over by the per-tick cap stay
 /// sorted in `carry` and are processed first on the following tick.
-pub struct TickScheduler<T> {
+pub struct TickScheduler<T, K = T> {
     current_tick: u64,
     next_sub_tick_order: u64,
     /// Rolling buffer of buckets for trigger ticks in
     /// `(current_tick, current_tick + RING_SIZE)`.
-    ring: Box<[Vec<Scheduled<T>>]>,
+    ring: Box<[Vec<Scheduled<T, K>>]>,
     /// Ticks scheduled `RING_SIZE` or more ahead, keyed by trigger tick.
-    far: BTreeMap<u64, Vec<Scheduled<T>>>,
+    far: BTreeMap<u64, Vec<Scheduled<T, K>>>,
     /// Sorted leftovers from the per-tick cap (and ticks scheduled for the
     /// current tick), processed before the ring on the next tick.
-    carry: Vec<Scheduled<T>>,
+    carry: Vec<Scheduled<T, K>>,
     /// Mirrors `LevelChunkTicks#ticksPerPosition`: a block/fluid type can only
-    /// have one pending tick per position. Maps to the trigger tick so
-    /// `will_tick_this_tick` can tell whether a tick is due this tick.
-    scheduled: BTreeMap<(BlockPos, T), u64>,
+    /// have one pending tick per position. Maps the type key to the trigger
+    /// tick so `will_tick_this_tick` can tell whether a tick is due this tick.
+    scheduled: BTreeMap<(BlockPos, K), u64>,
 }
 
-impl<T> TickScheduler<T> {
+impl<T, K> TickScheduler<T, K> {
     pub fn new() -> Self {
         Self {
             current_tick: 0,
             next_sub_tick_order: 0,
             ring: core::iter::repeat_with(Vec::new)
                 .take(RING_SIZE)
-                .collect::<Vec<Vec<Scheduled<T>>>>()
+                .collect::<Vec<Vec<Scheduled<T, K>>>>()
                 .into_boxed_slice(),
             far: BTreeMap::new(),
             carry: Vec::new(),
@@ -80,20 +81,20 @@ impl<T> TickScheduler<T> {
     }
 }
 
-impl<T: Ord + Clone> TickScheduler<T> {
+impl<T: Ord + Clone, K: Clone + Ord> TickScheduler<T, K> {
     /// Advances the scheduler one game tick and returns every tick that is due.
     ///
     /// The returned iterator yields ticks in the same order as Minecraft:
     /// trigger tick first, then priority, then the order in which they were
     /// scheduled.
-    pub fn tick(&mut self) -> Schedules<T> {
+    pub fn tick(&mut self) -> Schedules<T, K> {
         self.tick_limited(usize::MAX)
     }
 
     /// Same as [`TickScheduler::tick`], but processes at most `max_ticks`
     /// ticks. Leftover ticks stay scheduled for the next tick, matching
     /// Minecraft's `LevelTicks#tick(currentTick, maxTicksToProcess, ...)`.
-    pub fn tick_limited(&mut self, max_ticks: usize) -> Schedules<T> {
+    pub fn tick_limited(&mut self, max_ticks: usize) -> Schedules<T, K> {
         let mut due = self.collect_due();
 
         // Keep only up to `max_ticks`; the sorted rest stays in `carry` for the
@@ -104,7 +105,7 @@ impl<T: Ord + Clone> TickScheduler<T> {
 
         for scheduled in &due {
             self.scheduled
-                .remove(&(scheduled.pos, scheduled.value.clone()));
+                .remove(&(scheduled.pos, scheduled.key.clone()));
         }
 
         Schedules {
@@ -123,7 +124,7 @@ impl<T: Ord + Clone> TickScheduler<T> {
         &mut self,
         max_ticks: usize,
         mut defer: impl FnMut(BlockPos) -> bool,
-    ) -> Schedules<T> {
+    ) -> Schedules<T, K> {
         let mut due = self.collect_due();
 
         // Stable-partition in place: ticks to run keep their sorted order at the
@@ -153,7 +154,7 @@ impl<T: Ord + Clone> TickScheduler<T> {
 
         for scheduled in &due {
             self.scheduled
-                .remove(&(scheduled.pos, scheduled.value.clone()));
+                .remove(&(scheduled.pos, scheduled.key.clone()));
         }
 
         Schedules {
@@ -164,7 +165,7 @@ impl<T: Ord + Clone> TickScheduler<T> {
     /// Advances one tick and returns every due tick in Minecraft's order
     /// (trigger tick, then priority, then schedule order), without deciding
     /// which of them actually run.
-    fn collect_due(&mut self) -> Vec<Scheduled<T>> {
+    fn collect_due(&mut self) -> Vec<Scheduled<T, K>> {
         self.current_tick = self.current_tick.saturating_add(1);
         let current = self.current_tick;
 
@@ -199,27 +200,24 @@ impl<T: Ord + Clone> TickScheduler<T> {
         due
     }
 
-    /// Schedules `value` to tick after `ticks_after` game ticks.
-    ///
-    /// Like Minecraft, scheduling the same value at the same position while a
-    /// tick is already pending is a no-op.
-    pub fn schedule(
+    /// Schedules `value` under an explicit type key. Vanilla's block tick
+    /// scheduler deduplicates by `(pos, block type)`, so two states of the
+    /// same block at one position share a single pending tick.
+    pub fn schedule_keyed(
         &mut self,
         ticks_after: usize,
         priority: TickPriority,
         pos: BlockPos,
+        key: K,
         value: T,
     ) {
         let trigger_tick = self
             .current_tick
             .saturating_add(u64::try_from(ticks_after).unwrap_or(u64::MAX));
-        if self
-            .scheduled
-            .insert((pos, value.clone()), trigger_tick)
-            .is_some()
-        {
+        if self.scheduled.contains_key(&(pos, key.clone())) {
             return;
         }
+        self.scheduled.insert((pos, key.clone()), trigger_tick);
 
         let sub_tick_order = self.next_sub_tick_order;
         self.next_sub_tick_order = self.next_sub_tick_order.wrapping_add(1);
@@ -229,6 +227,7 @@ impl<T: Ord + Clone> TickScheduler<T> {
             sub_tick_order,
             trigger_tick,
             pos,
+            key,
             value,
         };
         if trigger_tick <= self.current_tick {
@@ -241,30 +240,54 @@ impl<T: Ord + Clone> TickScheduler<T> {
         }
     }
 
+    pub fn has_scheduled_keyed(&self, pos: BlockPos, key: &K) -> bool {
+        self.scheduled.contains_key(&(pos, key.clone()))
+    }
+
+    pub fn will_tick_keyed(&self, pos: BlockPos, key: &K) -> bool {
+        self.scheduled
+            .get(&(pos, key.clone()))
+            .is_some_and(|&trigger_tick| trigger_tick <= self.current_tick)
+    }
+}
+
+impl<T: Ord + Clone> TickScheduler<T, T> {
+    /// Schedules `value` to tick after `ticks_after` game ticks.
+    ///
+    /// Like Minecraft, scheduling the same value at the same position while a
+    /// tick is already pending is a no-op.
+    pub fn schedule(
+        &mut self,
+        ticks_after: usize,
+        priority: TickPriority,
+        pos: BlockPos,
+        value: T,
+    ) {
+        self.schedule_keyed(ticks_after, priority, pos, value.clone(), value);
+    }
+
     pub fn has_scheduled_tick(&self, pos: BlockPos, value: &T) -> bool {
-        self.scheduled.contains_key(&(pos, value.clone()))
+        self.has_scheduled_keyed(pos, value)
     }
 
     /// `LevelTicks#willTickThisTick`: whether a tick for `value` at `pos` is
     /// due to run on the current tick.
     pub fn will_tick_this_tick(&self, pos: BlockPos, value: &T) -> bool {
-        self.scheduled
-            .get(&(pos, value.clone()))
-            .is_some_and(|&trigger_tick| trigger_tick <= self.current_tick)
+        self.will_tick_keyed(pos, value)
     }
 }
 
-impl<T> Default for TickScheduler<T> {
+impl<T, K> Default for TickScheduler<T, K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub struct Schedules<T> {
-    inner: alloc::vec::IntoIter<Scheduled<T>>,
+pub struct Schedules<T, K> {
+    inner: alloc::vec::IntoIter<Scheduled<T, K>>,
 }
 
-impl<T> Schedules<T> {
+impl<T, K> Schedules<T, K> {
     pub fn is_empty(&self) -> bool {
         self.inner.len() == 0
     }
@@ -274,7 +297,7 @@ impl<T> Schedules<T> {
     }
 }
 
-impl<T> Iterator for Schedules<T> {
+impl<T, K> Iterator for Schedules<T, K> {
     type Item = (BlockPos, T);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -286,7 +309,7 @@ impl<T> Iterator for Schedules<T> {
     }
 }
 
-impl<T> ExactSizeIterator for Schedules<T> {}
+impl<T, K> ExactSizeIterator for Schedules<T, K> {}
 
 #[cfg(test)]
 mod tests {
