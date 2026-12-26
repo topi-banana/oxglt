@@ -8,6 +8,7 @@
 
 pub mod comparator;
 pub mod diode;
+pub use crate::glass_pane;
 pub use crate::note_block;
 pub use crate::tnt;
 pub use crate::tnt_block;
@@ -32,6 +33,15 @@ pub use torch::{REDSTONE_TORCH, RedstoneTorchBlock};
 pub use wall_torch::{WALL_REDSTONE_TORCH, WallRedstoneTorchBlock};
 pub use wire::{REDSTONE_WIRE, RedstoneWireBlock};
 
+pub use crate::glass_pane::{
+    DEFAULT_GLASS_PANE_STATE, GLASS_PANE, GLASS_PANE_BASE, GLASS_PANE_BLOCK, GLASS_PANE_COUNT,
+    GLASS_PANE_DEFAULT_STATE, GLASS_PANE_EXPLOSION_RESISTANCE, GLASS_PANE_INSTRUMENT,
+    GLASS_PANE_STATE, GLASS_PANE_STRENGTH, GlassPane, GlassPaneBlock, GlassPaneState,
+    IronBarsBlock, attaches_to, connects_to_neighbor, glass_pane_east, glass_pane_north,
+    glass_pane_side, glass_pane_south, glass_pane_state, glass_pane_waterlogged, glass_pane_west,
+    glass_pane_with_connection, glass_pane_with_east, glass_pane_with_north, glass_pane_with_south,
+    glass_pane_with_waterlogged, glass_pane_with_west, is_glass_pane,
+};
 pub use crate::note_block::{
     DEFAULT_INSTRUMENT as NOTE_BLOCK_DEFAULT_INSTRUMENT,
     INSTRUMENT_COUNT as NOTE_BLOCK_INSTRUMENT_COUNT, NOTE_BLOCK, NOTE_BLOCK_BASE, NOTE_BLOCK_COUNT,
