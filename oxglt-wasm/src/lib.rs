@@ -596,10 +596,44 @@ mod tests {
     }
 
     #[test]
+    fn world_accepts_and_connects_glass_pane() {
+        let mut world = World::new();
+        world.try_set_block(0, 2, 0, "glass_pane").unwrap();
+        assert_eq!(
+            world.get_block(0, 2, 0),
+            "glass_pane[north=false,east=false,south=false,west=false,waterlogged=false]"
+        );
+        assert!(
+            world
+                .try_set_block(1, 2, 0, "glass_pane[waterlogged=true]")
+                .is_ok()
+        );
+        assert_eq!(
+            world.get_block(0, 2, 0),
+            "glass_pane[north=false,east=true,south=false,west=false,waterlogged=false]"
+        );
+        assert_eq!(
+            world.get_block(1, 2, 0),
+            "glass_pane[north=false,east=false,south=false,west=true,waterlogged=true]"
+        );
+        assert!(world.try_set_block(2, 2, 0, "stone").is_ok());
+        assert_eq!(
+            world.get_block(1, 2, 0),
+            "glass_pane[north=false,east=true,south=false,west=true,waterlogged=true]"
+        );
+        assert!(world.try_set_block(2, 2, 0, "air").is_ok());
+        assert_eq!(
+            world.get_block(1, 2, 0),
+            "glass_pane[north=false,east=false,south=false,west=true,waterlogged=true]"
+        );
+    }
+
+    #[test]
     fn render_smoke() {
         let mut world = World::new();
         world.try_fill(-1, 0, -1, 1, 0, 1, "stone").unwrap();
         world.try_set_block(0, 1, 0, "slime_block").unwrap();
+        world.try_set_block(0, 1, 1, "glass_pane").unwrap();
         let renderer = Renderer::new();
         let image = renderer
             .try_render(&world, 4.0, 4.0, 6.0, 25.0, -25.0, 60.0, 64, 48)

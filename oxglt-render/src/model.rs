@@ -14,6 +14,7 @@ use alloc::{
 };
 
 use oxglt_blocks::NoteBlockInstrument;
+use oxglt_blocks::glass_pane::{GlassPaneState, glass_pane_state, is_glass_pane};
 use oxglt_blocks::note_block::{
     NOTE_COUNT, is_note_block, note_block_instrument, note_block_note, note_block_powered,
     note_block_state,
@@ -104,11 +105,12 @@ pub struct StateModel {
 
 // -- Blockstate files -------------------------------------------------------
 
-const BLOCKSTATE_IDS: [&str; 19] = [
+const BLOCKSTATE_IDS: [&str; 20] = [
     "stone",
     "oak_planks",
     "bricks",
     "tinted_glass",
+    "glass_pane",
     "redstone_torch",
     "redstone_wall_torch",
     "repeater",
@@ -188,6 +190,80 @@ impl PackBlockstates {
             self.defs.get("redstone_wire"),
             Some(BlockstateDef::Multipart(_))
         )
+    }
+
+    pub fn has_pane_multipart(&self) -> bool {
+        matches!(
+            self.defs.get("glass_pane"),
+            Some(BlockstateDef::Multipart(_))
+        )
+    }
+
+    /// All model names referenced by the pack's glass pane multipart.
+    pub fn pane_model_names(&self) -> Vec<String> {
+        let Some(BlockstateDef::Multipart(parts)) = self.defs.get("glass_pane") else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for part in parts {
+            for variant in &part.variants {
+                if !names.contains(&variant.model) {
+                    names.push(variant.model.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// Resolves pack-defined glass pane models for a state: multipart parts
+    /// when the pack uses `multipart`, or a single variant when it uses
+    /// `variants`. Returns `None` when the pack has no pane blockstate.
+    pub fn resolve_pane_models(&self, state: BlockState) -> Option<Vec<StateModel>> {
+        match self.defs.get("glass_pane")? {
+            BlockstateDef::Multipart(_) => {
+                let pane = GlassPaneState::decode(state);
+                Some(self.pane_shape_variants(
+                    pane.north,
+                    pane.east,
+                    pane.south,
+                    pane.west,
+                    pane.waterlogged,
+                ))
+            }
+            BlockstateDef::Variants(_) => self.resolve_variant(state).map(|model| vec![model]),
+        }
+    }
+
+    /// Multipart variants selected for a glass pane state's connections.
+    pub fn pane_shape_variants(
+        &self,
+        north: bool,
+        east: bool,
+        south: bool,
+        west: bool,
+        waterlogged: bool,
+    ) -> Vec<StateModel> {
+        let Some(BlockstateDef::Multipart(parts)) = self.defs.get("glass_pane") else {
+            return Vec::new();
+        };
+        let props = BTreeMap::from([
+            ("north", north.to_string()),
+            ("east", east.to_string()),
+            ("south", south.to_string()),
+            ("west", west.to_string()),
+            ("waterlogged", waterlogged.to_string()),
+        ]);
+        let mut out = Vec::new();
+        for part in parts {
+            let matches = part
+                .when
+                .as_ref()
+                .is_none_or(|cond| condition_matches(cond, &props));
+            if matches {
+                out.extend(part.variants.iter().cloned());
+            }
+        }
+        out
     }
 
     /// All model names referenced by the pack's redstone wire multipart.
@@ -419,6 +495,19 @@ fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(Strin
     if is_redstone_block(state) {
         return Some(("redstone_block", Vec::new()));
     }
+    if is_glass_pane(state) {
+        let pane = GlassPaneState::decode(state);
+        return Some((
+            "glass_pane",
+            vec![
+                ("north".to_string(), pane.north.to_string()),
+                ("east".to_string(), pane.east.to_string()),
+                ("south".to_string(), pane.south.to_string()),
+                ("west".to_string(), pane.west.to_string()),
+                ("waterlogged".to_string(), pane.waterlogged.to_string()),
+            ],
+        ));
+    }
     if is_torch(state) {
         return Some((
             "redstone_torch",
@@ -572,6 +661,17 @@ fn state_block_properties(state: BlockState) -> Option<(&'static str, Vec<(Strin
 /// resolved model (including pack blockstate models).
 pub fn renderable_states() -> Vec<BlockState> {
     let mut states = vec![STONE, OAK_PLANKS, BRICKS, TINTED_GLASS];
+    for waterlogged in [false, true] {
+        for north in [false, true] {
+            for east in [false, true] {
+                for south in [false, true] {
+                    for west in [false, true] {
+                        states.push(glass_pane_state(north, east, south, west, waterlogged));
+                    }
+                }
+            }
+        }
+    }
     for lit in [false, true] {
         states.push(torch_state(lit));
         for facing in Direction::HORIZONTAL {
@@ -690,6 +790,9 @@ fn value_string_map(value: Option<&Value>) -> BTreeMap<String, String> {
     if let Some(obj) = value.and_then(Value::as_object) {
         for (key, val) in obj {
             if let Some(text) = val.as_str() {
+                out.insert(key.clone(), text.to_string());
+            } else if let Some(text) = val.get("sprite").and_then(Value::as_str) {
+                // 26.x sprite objects: {"sprite": "minecraft:block/...", "force_translucent": true}
                 out.insert(key.clone(), text.to_string());
             }
         }
@@ -1432,6 +1535,101 @@ fn honey_block_model() -> RawModel {
     }
 }
 
+fn glass_pane_template_post() -> RawModel {
+    let mut faces = vec![
+        (Direction::Down, rf([7.0, 7.0, 9.0, 9.0], "#edge", None)),
+        (Direction::Up, rf([7.0, 7.0, 9.0, 9.0], "#edge", None)),
+    ];
+    faces.sort_by_key(|(d, _)| *d as u8);
+    RawModel {
+        parent: None,
+        textures: BTreeMap::new(),
+        elements: Some(vec![RawElement {
+            from: [7.0, 0.0, 7.0],
+            to: [9.0, 16.0, 9.0],
+            rotation: None,
+            shade: true,
+            faces,
+        }]),
+    }
+}
+
+fn glass_pane_template_side(alt: bool) -> RawModel {
+    let (from, to, faces) = if alt {
+        let mut faces = vec![
+            (Direction::Down, rf([7.0, 0.0, 9.0, 7.0], "#edge", None)),
+            (Direction::Up, rf([7.0, 0.0, 9.0, 7.0], "#edge", None)),
+            (
+                Direction::South,
+                rf([7.0, 0.0, 9.0, 16.0], "#edge", Some(Direction::South)),
+            ),
+            (Direction::West, rf([7.0, 0.0, 0.0, 16.0], "#pane", None)),
+            (Direction::East, rf([0.0, 0.0, 7.0, 16.0], "#pane", None)),
+        ];
+        faces.sort_by_key(|(d, _)| *d as u8);
+        ([7.0, 0.0, 9.0], [9.0, 16.0, 16.0], faces)
+    } else {
+        let mut faces = vec![
+            (Direction::Down, rf([7.0, 0.0, 9.0, 7.0], "#edge", None)),
+            (Direction::Up, rf([7.0, 0.0, 9.0, 7.0], "#edge", None)),
+            (
+                Direction::North,
+                rf([7.0, 0.0, 9.0, 16.0], "#edge", Some(Direction::North)),
+            ),
+            (Direction::West, rf([16.0, 0.0, 9.0, 16.0], "#pane", None)),
+            (Direction::East, rf([9.0, 0.0, 16.0, 16.0], "#pane", None)),
+        ];
+        faces.sort_by_key(|(d, _)| *d as u8);
+        ([7.0, 0.0, 0.0], [9.0, 16.0, 7.0], faces)
+    };
+    RawModel {
+        parent: None,
+        textures: BTreeMap::new(),
+        elements: Some(vec![RawElement {
+            from,
+            to,
+            rotation: None,
+            shade: true,
+            faces,
+        }]),
+    }
+}
+
+fn glass_pane_template_noside(alt: bool) -> RawModel {
+    let face = if alt {
+        (Direction::East, rf([7.0, 0.0, 9.0, 16.0], "#pane", None))
+    } else {
+        (Direction::North, rf([9.0, 0.0, 7.0, 16.0], "#pane", None))
+    };
+    RawModel {
+        parent: None,
+        textures: BTreeMap::new(),
+        elements: Some(vec![RawElement {
+            from: [7.0, 0.0, 7.0],
+            to: [9.0, 16.0, 9.0],
+            rotation: None,
+            shade: true,
+            faces: vec![face],
+        }]),
+    }
+}
+
+fn glass_pane_model(parent: &str, with_edge: bool) -> RawModel {
+    let mut textures = BTreeMap::new();
+    if with_edge {
+        textures.insert(
+            "edge".to_string(),
+            "minecraft:block/glass_pane_top".to_string(),
+        );
+    }
+    textures.insert("pane".to_string(), "minecraft:block/glass".to_string());
+    RawModel {
+        parent: Some(parent.to_string()),
+        textures,
+        elements: None,
+    }
+}
+
 fn wire_flat_element(
     from: [f32; 3],
     to: [f32; 3],
@@ -1684,6 +1882,23 @@ fn builtin_raw_model(name: &str) -> Option<RawModel> {
         "block/note_block" => Some(cube_all_model("minecraft:block/note_block")),
         "block/redstone_block" => Some(cube_all_model("minecraft:block/redstone_block")),
         "block/tnt" => Some(tnt_model()),
+        "block/template_glass_pane_post" => Some(glass_pane_template_post()),
+        "block/template_glass_pane_side" => Some(glass_pane_template_side(false)),
+        "block/template_glass_pane_side_alt" => Some(glass_pane_template_side(true)),
+        "block/template_glass_pane_noside" => Some(glass_pane_template_noside(false)),
+        "block/template_glass_pane_noside_alt" => Some(glass_pane_template_noside(true)),
+        "block/glass_pane_post" => Some(glass_pane_model("block/template_glass_pane_post", true)),
+        "block/glass_pane_side" => Some(glass_pane_model("block/template_glass_pane_side", true)),
+        "block/glass_pane_side_alt" => {
+            Some(glass_pane_model("block/template_glass_pane_side_alt", true))
+        }
+        "block/glass_pane_noside" => {
+            Some(glass_pane_model("block/template_glass_pane_noside", false))
+        }
+        "block/glass_pane_noside_alt" => Some(glass_pane_model(
+            "block/template_glass_pane_noside_alt",
+            false,
+        )),
         "block/redstone_dust_dot" => Some(wire_dot_model()),
         "block/redstone_dust_side" => Some(wire_side_model(false)),
         "block/redstone_dust_side_alt" => Some(wire_side_model(true)),
@@ -1831,6 +2046,53 @@ pub const WIRE_COMPONENT_MODELS: [&str; 6] = [
     "block/redstone_dust_up",
 ];
 
+pub const PANE_COMPONENT_MODELS: [&str; 5] = [
+    "block/glass_pane_post",
+    "block/glass_pane_side",
+    "block/glass_pane_side_alt",
+    "block/glass_pane_noside",
+    "block/glass_pane_noside_alt",
+];
+
+/// Built-in multipart model selection for a glass pane state, mirroring
+/// vanilla's `glass_pane.json` blockstate.
+pub(crate) fn builtin_glass_pane_variants(state: BlockState) -> Vec<StateModel> {
+    if !is_glass_pane(state) {
+        return Vec::new();
+    }
+    let pane = GlassPaneState::decode(state);
+    let variant = |model: &str, y: f32| StateModel {
+        model: model.to_string(),
+        rotation: ModelRotation::new(0.0, y),
+    };
+    let mut out = vec![variant("block/glass_pane_post", 0.0)];
+    if pane.north {
+        out.push(variant("block/glass_pane_side", 0.0));
+    }
+    if pane.east {
+        out.push(variant("block/glass_pane_side", 90.0));
+    }
+    if pane.south {
+        out.push(variant("block/glass_pane_side_alt", 0.0));
+    }
+    if pane.west {
+        out.push(variant("block/glass_pane_side_alt", 90.0));
+    }
+    if !pane.north {
+        out.push(variant("block/glass_pane_noside", 0.0));
+    }
+    if !pane.east {
+        out.push(variant("block/glass_pane_noside_alt", 0.0));
+    }
+    if !pane.south {
+        out.push(variant("block/glass_pane_noside_alt", 90.0));
+    }
+    if !pane.west {
+        out.push(variant("block/glass_pane_noside", 270.0));
+    }
+    out
+}
+
 /// All built-in vanilla-compatible base models (excluding the wire multipart
 /// combination, which is assembled from [`WIRE_COMPONENT_MODELS`]).
 #[cfg(test)]
@@ -1863,6 +2125,11 @@ pub fn required_model_names() -> Vec<String> {
         "block/note_block".to_string(),
         "block/redstone_block".to_string(),
         "block/tnt".to_string(),
+        "block/glass_pane_post".to_string(),
+        "block/glass_pane_side".to_string(),
+        "block/glass_pane_side_alt".to_string(),
+        "block/glass_pane_noside".to_string(),
+        "block/glass_pane_noside_alt".to_string(),
     ];
     for delay in 1..=4 {
         names.push(format!("block/repeater_{delay}tick"));
@@ -1894,11 +2161,12 @@ pub(crate) fn is_known_state(state: BlockState) -> bool {
             || state == HONEY
             || is_note_block(state)
             || is_tnt(state)
-            || is_redstone_block(state))
+            || is_redstone_block(state)
+            || is_glass_pane(state))
 }
 
 /// Model name and block-state rotation for a block state. Returns `None` for
-/// air and redstone dust (which uses the multipart wire renderer).
+/// air, redstone dust and glass panes (which use multipart renderers).
 pub fn state_model(state: BlockState) -> Option<StateModel> {
     if is_solid_state(state) {
         return Some(StateModel {

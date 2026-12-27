@@ -71,6 +71,7 @@ export const Blocks: Readonly<{
   STICKY_PISTON: 'sticky_piston';
   NOTE_BLOCK: 'note_block';
   TNT: 'tnt';
+  GLASS_PANE: 'glass_pane';
 }>;
 
 export const Directions: Readonly<{

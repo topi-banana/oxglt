@@ -1,5 +1,6 @@
 import blockGallery from './examples/block-gallery.js?raw';
 import flyingMachine from './examples/flying-machine.js?raw';
+import glassPane from './examples/glass-pane.js?raw';
 import minimal from './examples/minimal.js?raw';
 import redstoneLine from './examples/redstone-line.js?raw';
 import slimePusher from './examples/slime-pusher.js?raw';
@@ -42,6 +43,12 @@ export const examples: Example[] = [
     title: 'Primed TNT entity',
     description: 'Prime TNT with redstone and inspect the live entity objects with console.log.',
     code: tntEntity,
+  },
+  {
+    id: 'glass-pane',
+    title: 'Glass pane screen',
+    description: 'Connected, waterlogged and translucent glass panes with a redstone circuit.',
+    code: glassPane,
   },
   {
     id: 'minimal',

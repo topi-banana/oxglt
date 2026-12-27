@@ -57,6 +57,7 @@ export const Blocks = Object.freeze({
   STICKY_PISTON: 'sticky_piston',
   NOTE_BLOCK: 'note_block',
   TNT: 'tnt',
+  GLASS_PANE: 'glass_pane',
 });
 
 /** Direction names for block-state properties such as `facing`. */

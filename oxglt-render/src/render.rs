@@ -9,6 +9,7 @@ use alloc::{
 };
 use core::cell::RefCell;
 
+use oxglt_blocks::glass_pane::{GLASS_PANE_BASE, GLASS_PANE_COUNT, GlassPaneState, is_glass_pane};
 use oxglt_blocks::redstone::{
     comparator::is_comparator,
     observer::is_observer,
@@ -31,8 +32,8 @@ use crate::{
         fast_rsqrt, fast_rsqrt2, fast_sqrt, floor, nearest_direction, pow64, sqrt, tan,
     },
     model::{
-        LocalFace, PackBlockstates, StateModel, WIRE_COMPONENT_MODELS, bake_model, is_known_state,
-        renderable_states, resolve_model,
+        LocalFace, PANE_COMPONENT_MODELS, PackBlockstates, StateModel, WIRE_COMPONENT_MODELS,
+        bake_model, builtin_glass_pane_variants, is_known_state, renderable_states, resolve_model,
     },
     pack::{ResourcePack, TextureImage},
     shader::ShaderPack,
@@ -102,6 +103,9 @@ pub struct Scene {
     pub models: BTreeMap<String, BakedModel>,
     pub wire_models: Vec<BakedModel>,
     pub wire_power_models: Vec<BakedModel>,
+    /// Combined multipart models for each glass pane state, indexed by
+    /// `state.raw() - GLASS_PANE_BASE`.
+    pub pane_models: Vec<BakedModel>,
     pub textures: BTreeMap<String, TextureImage>,
     pub warnings: Vec<String>,
     blockstates: PackBlockstates,
@@ -130,6 +134,12 @@ impl Scene {
             needed_models.extend(blockstates.wire_model_names());
         } else {
             needed_models.extend(WIRE_COMPONENT_MODELS.iter().map(|s| s.to_string()));
+        }
+        let pack_pane = blockstates.has_pane_multipart();
+        if pack_pane {
+            needed_models.extend(blockstates.pane_model_names());
+        } else {
+            needed_models.extend(PANE_COMPONENT_MODELS.iter().map(|s| s.to_string()));
         }
 
         let mut local_models: BTreeMap<String, Vec<LocalFace>> = BTreeMap::new();
@@ -173,28 +183,18 @@ impl Scene {
             models.insert(name, BakedModel { faces });
         }
 
+        let mut pane_models = Vec::with_capacity(GLASS_PANE_COUNT as usize);
+        for offset in 0..GLASS_PANE_COUNT {
+            let state = BlockState::new(GLASS_PANE_BASE + offset);
+            let variants = blockstates
+                .resolve_pane_models(state)
+                .unwrap_or_else(|| builtin_glass_pane_variants(state));
+            pane_models.push(combine_state_models(&models, &variants));
+        }
+
         let mut wire_models = Vec::with_capacity(81);
         let mut wire_power_models = Vec::new();
         if pack_wire {
-            let build_wire = |variants: Vec<StateModel>| -> BakedModel {
-                let mut faces = Vec::new();
-                for variant in variants {
-                    let Some(model) = models.get(&variant.model) else {
-                        continue;
-                    };
-                    if variant.rotation == ModelRotation::NONE {
-                        faces.extend(model.faces.iter().cloned());
-                    } else {
-                        faces.extend(
-                            model
-                                .faces
-                                .iter()
-                                .map(|f| rotate_face_rotation(f, variant.rotation)),
-                        );
-                    }
-                }
-                BakedModel { faces }
-            };
             for code in 0..81usize {
                 let w = code % 3;
                 let s = (code / 3) % 3;
@@ -205,15 +205,17 @@ impl Scene {
                     2 => "up",
                     _ => "none",
                 };
-                wire_models.push(build_wire(blockstates.wire_shape_variants(
+                let variants = blockstates.wire_shape_variants(
                     side_name(n),
                     side_name(e),
                     side_name(s),
                     side_name(w),
-                )));
+                );
+                wire_models.push(combine_state_models(&models, &variants));
             }
             for power in 0..16u8 {
-                wire_power_models.push(build_wire(blockstates.wire_power_variants(power)));
+                let variants = blockstates.wire_power_variants(power);
+                wire_power_models.push(combine_state_models(&models, &variants));
             }
         } else {
             let mut components: [BakedModel; 6] = Default::default();
@@ -235,17 +237,34 @@ impl Scene {
         let mut prepared_faces = Vec::new();
         let mut prepared_models = Vec::new();
         let mut state_lookup = vec![u16::MAX; u16::MAX as usize + 1];
+        for (offset, model) in pane_models.iter().enumerate() {
+            let range = prepare_faces(
+                &model.faces,
+                ModelRotation::NONE,
+                &texture_index,
+                sun_dir,
+                &mut prepared_faces,
+            );
+            debug_assert!(prepared_models.len() < u16::MAX as usize);
+            let idx = prepared_models.len() as u16;
+            prepared_models.push(PreparedStateModel {
+                faces: range,
+                emissive: false,
+                translucent: true,
+            });
+            state_lookup[GLASS_PANE_BASE as usize + offset] = idx;
+        }
         let mut model_cache: BTreeMap<(String, u32, u32, bool, bool), u16> = BTreeMap::new();
         for raw in 1..=u16::MAX {
             let state = BlockState::new(raw);
-            if !is_known_state(state) || is_wire(state) {
+            if !is_known_state(state) || is_wire(state) || is_glass_pane(state) {
                 continue;
             }
             let Some(resolved) = blockstates.resolve_state(state) else {
                 continue;
             };
             let emissive = is_emissive(state);
-            let translucent = crate::blocks::is_translucent_full_cube(state);
+            let translucent = crate::blocks::is_translucent(state);
             let key = (
                 resolved.model.clone(),
                 resolved.rotation.x.to_bits(),
@@ -331,6 +350,7 @@ impl Scene {
             models,
             wire_models,
             wire_power_models,
+            pane_models,
             textures,
             warnings,
             blockstates,
@@ -397,6 +417,29 @@ fn rotate_face_rotation(face: &BakedFace, rotation: ModelRotation) -> BakedFace 
         .cullface
         .map(|d| nearest_direction(rotation.apply_dir(direction_vec(d))));
     out
+}
+
+fn combine_state_models(
+    models: &BTreeMap<String, BakedModel>,
+    variants: &[StateModel],
+) -> BakedModel {
+    let mut faces = Vec::new();
+    for variant in variants {
+        let Some(model) = models.get(&variant.model) else {
+            continue;
+        };
+        if variant.rotation == ModelRotation::NONE {
+            faces.extend(model.faces.iter().cloned());
+        } else {
+            faces.extend(
+                model
+                    .faces
+                    .iter()
+                    .map(|f| rotate_face_rotation(f, variant.rotation)),
+            );
+        }
+    }
+    BakedModel { faces }
 }
 
 fn prepare_faces(
@@ -1341,6 +1384,24 @@ fn queue_prepared_face<const N: usize>(
         let neighbor_state = cluster
             .get_block_state(neighbor_pos)
             .unwrap_or(BlockState::AIR);
+        if is_glass_pane(neighbor_state) {
+            let current_state = cluster.get_block_state(pos).unwrap_or(BlockState::AIR);
+            if is_glass_pane(current_state) {
+                let direction = prepared.normal_dir;
+                // `IronBarsBlock#skipRendering`: stacked panes skip their
+                // horizontal faces, and connected neighbours skip the facing
+                // arm caps.
+                let skip = if direction.is_horizontal() {
+                    GlassPaneState::decode(current_state).side(direction)
+                        && GlassPaneState::decode(neighbor_state).side(direction.opposite())
+                } else {
+                    true
+                };
+                if skip {
+                    return;
+                }
+            }
+        }
         if is_opaque_cube(neighbor_state) {
             if prepared.cull_dir == Some(prepared.normal_dir) {
                 return;

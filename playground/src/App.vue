@@ -773,6 +773,12 @@ return renderer.render(world, {
                   <code>unstable</code>
                 </li>
                 <li>
+                  <code>glass_pane</code> (alias <code>pane</code>):
+                  <code>north</code>, <code>east</code>, <code>south</code>,
+                  <code>west</code>, <code>waterlogged</code>; connects automatically to
+                  sturdy horizontal neighbours and other panes
+                </li>
+                <li>
                   <code>piston_head</code>, <code>moving_piston</code>: usually created by pistons
                   (<code>facing</code>, <code>type=normal|sticky</code>, <code>short</code>)
                 </li>
