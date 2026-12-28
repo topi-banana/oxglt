@@ -1,11 +1,21 @@
+use alloc::string::{String, ToString};
 use oxglt_util::{
     math::floor_i32,
     pos::{BlockPos, ChunkPos},
 };
+pub use uuid::Uuid;
 
 use crate::cluster::Cluster;
 
 pub use oxglt_util::math::{AABB, Aabb, BoundingBox, Vec3};
+
+/// `Mth.createInsecureUUID(RandomSource)`: a random RFC 4122 version 4 UUID.
+/// Vanilla generates it from the entity's `RandomSource`; this crate does not
+/// model `RandomSource` yet, so it uses the platform RNG through the `uuid`
+/// crate while preserving the same version and variant bits.
+pub fn create_insecure_uuid() -> Uuid {
+    Uuid::new_v4()
+}
 
 /// `Entity.MoveSimulationType` (26.4.1): which logical sides simulate an
 /// entity's movement.
@@ -121,6 +131,9 @@ impl Default for EntityDimensions {
 /// remain cheaply cloneable.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EntityData {
+    /// `Entity#uuid`: the entity's unique identifier. Vanilla initializes it
+    /// to a random version 4 UUID (`Mth.createInsecureUUID`).
+    pub uuid: Uuid,
     /// `Entity#position`: double-precision entity position.
     pub position: Vec3,
     /// `Entity#blockPosition`: cached floor of `position`.
@@ -166,10 +179,19 @@ pub struct EntityData {
 }
 
 impl EntityData {
-    /// Creates the base state like `Entity(EntityType, Level)`: zero position,
-    /// zero block/chunk position and a bounding box built at the origin.
+    /// Creates the base state like `Entity(EntityType, Level)`: a fresh
+    /// version 4 UUID, zero position, zero block/chunk position and a bounding
+    /// box built at the origin.
     pub fn new(dimensions: EntityDimensions) -> Self {
+        Self::new_with_uuid(dimensions, create_insecure_uuid())
+    }
+
+    /// Creates the base state with an explicit UUID, for loading an entity or
+    /// deterministic tests. Vanilla reaches the same state by calling
+    /// [`EntityData::set_uuid`] after construction.
+    pub fn new_with_uuid(dimensions: EntityDimensions, uuid: Uuid) -> Self {
         let mut data = Self {
+            uuid,
             position: Vec3::ZERO,
             block_position: BlockPos::new(0, 0, 0),
             chunk_position: ChunkPos::new(0, 0),
@@ -200,6 +222,46 @@ impl EntityData {
         let mut data = Self::new(dimensions);
         data.set_position(position);
         data
+    }
+
+    /// Alias for [`EntityData::new_with_uuid`].
+    pub fn with_uuid(dimensions: EntityDimensions, uuid: Uuid) -> Self {
+        Self::new_with_uuid(dimensions, uuid)
+    }
+
+    /// `Entity#getUUID`.
+    pub fn get_uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    /// Alias for [`EntityData::get_uuid`].
+    pub fn uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    /// `Entity#getStringUUID`: the canonical lowercase hyphenated form.
+    pub fn get_string_uuid(&self) -> String {
+        self.uuid.to_string()
+    }
+
+    /// `Entity#setUUID`.
+    pub fn set_uuid(&mut self, uuid: Uuid) {
+        self.uuid = uuid;
+    }
+
+    /// The entity id, represented by its UUID.
+    pub fn get_id(&self) -> Uuid {
+        self.uuid
+    }
+
+    /// Alias for [`EntityData::get_id`].
+    pub fn id(&self) -> Uuid {
+        self.uuid
+    }
+
+    /// Alias for [`EntityData::set_uuid`].
+    pub fn set_id(&mut self, uuid: Uuid) {
+        self.set_uuid(uuid);
     }
 
     pub fn position(&self) -> Vec3 {
@@ -659,6 +721,44 @@ pub trait Entity<const N: usize> {
         }
     }
 
+    /// `Entity#getUUID`. Minimal entities that do not expose [`EntityData`]
+    /// report the nil UUID.
+    fn get_uuid(&self) -> Uuid {
+        self.entity_state().map_or(Uuid::nil(), |state| state.uuid)
+    }
+
+    /// Alias for [`Entity::get_uuid`].
+    fn uuid(&self) -> Uuid {
+        self.get_uuid()
+    }
+
+    /// `Entity#getStringUUID`.
+    fn get_string_uuid(&self) -> String {
+        self.get_uuid().to_string()
+    }
+
+    /// `Entity#setUUID`.
+    fn set_uuid(&mut self, uuid: Uuid) {
+        if let Some(state) = self.entity_state_mut() {
+            state.set_uuid(uuid);
+        }
+    }
+
+    /// The entity id, represented by its UUID.
+    fn get_id(&self) -> Uuid {
+        self.get_uuid()
+    }
+
+    /// Alias for [`Entity::get_id`].
+    fn id(&self) -> Uuid {
+        self.get_id()
+    }
+
+    /// Alias for [`Entity::set_uuid`].
+    fn set_id(&mut self, uuid: Uuid) {
+        self.set_uuid(uuid);
+    }
+
     /// `Entity#xo`.
     fn xo(&self) -> f64 {
         self.entity_state().map_or(0.0, |state| state.xo)
@@ -1065,9 +1165,40 @@ pub struct EntityTickArgs<'a, 'block, const N: usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::{Variant, Version};
 
     fn data() -> EntityData {
         EntityData::new(EntityDimensions::fixed(0.98, 0.98).with_eye_height(0.15))
+    }
+
+    #[test]
+    fn constructor_generates_a_fresh_vanilla_uuid() {
+        let a = data();
+        let b = data();
+        assert_ne!(a.get_uuid(), b.get_uuid());
+        assert!(!a.get_uuid().is_nil());
+        assert_eq!(a.get_uuid().get_version(), Some(Version::Random));
+        assert_eq!(a.get_uuid().get_variant(), Variant::RFC4122);
+        assert_eq!(a.get_uuid(), a.uuid());
+        assert_eq!(a.get_uuid(), a.id());
+        assert_eq!(a.get_string_uuid(), a.get_uuid().to_string());
+    }
+
+    #[test]
+    fn set_uuid_replaces_the_entity_identity() {
+        let mut a = data();
+        let fixed = Uuid::parse_str("01234567-89ab-4def-8123-456789abcdef").unwrap();
+        a.set_uuid(fixed);
+        assert_eq!(a.get_uuid(), fixed);
+        assert_eq!(a.get_id(), fixed);
+        assert_eq!(a.get_string_uuid(), "01234567-89ab-4def-8123-456789abcdef");
+        a.set_id(a.get_uuid());
+        assert_eq!(a.get_uuid(), fixed);
+
+        let mut b = EntityData::new_with_uuid(EntityDimensions::default(), fixed);
+        assert_eq!(b.get_uuid(), fixed);
+        b.set_id(a.get_uuid());
+        assert_eq!(b.get_uuid(), fixed);
     }
 
     #[test]

@@ -113,8 +113,7 @@ pub fn register<const N: usize>(palette: &mut oxglt_core::palette::Palette<'_, N
 /// `TntBlock#prime(Level, BlockPos)`: spawn a primed TNT entity at the block.
 pub fn prime<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos) -> bool {
     let tnt = PrimedTnt::new(pos);
-    cluster.add_entity(Box::new(tnt));
-    true
+    cluster.add_entity(Box::new(tnt))
 }
 
 pub fn prime_tnt<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos) -> bool {
@@ -162,8 +161,7 @@ pub fn on_destroyed_by_explosion_with_roll<const N: usize>(
     let fuse = (roll % (DEFAULT_FUSE / 4)) + DEFAULT_FUSE / 8;
     let mut tnt = PrimedTnt::new(pos);
     tnt.set_fuse(fuse);
-    cluster.add_entity(Box::new(tnt));
-    true
+    cluster.add_entity(Box::new(tnt))
 }
 
 /// `TntBlock#onDestroyedByExplosion` using the deterministic first roll.
@@ -527,6 +525,34 @@ impl<const N: usize> Entity<N> for PrimedTnt {
 /// inherent means callers do not have to import the `Entity` trait and cannot
 /// hit const-generic inference ambiguities.
 impl PrimedTnt {
+    pub fn get_uuid(&self) -> uuid::Uuid {
+        self.base.get_uuid()
+    }
+
+    pub fn uuid(&self) -> uuid::Uuid {
+        self.base.uuid()
+    }
+
+    pub fn get_string_uuid(&self) -> alloc::string::String {
+        self.base.get_string_uuid()
+    }
+
+    pub fn set_uuid(&mut self, uuid: uuid::Uuid) {
+        self.base.set_uuid(uuid);
+    }
+
+    pub fn get_id(&self) -> uuid::Uuid {
+        self.base.get_id()
+    }
+
+    pub fn id(&self) -> uuid::Uuid {
+        self.base.id()
+    }
+
+    pub fn set_id(&mut self, uuid: uuid::Uuid) {
+        self.base.set_id(uuid);
+    }
+
     pub fn position(&self) -> Vec3 {
         self.base.position()
     }
@@ -1162,8 +1188,57 @@ mod tests {
 #[cfg(test)]
 mod entity_state_tests {
     use super::*;
+    use alloc::string::ToString;
     use oxglt_core::entity::MoveSimulationType;
     use oxglt_core::palette::Palette;
+    use uuid::{Uuid, Variant, Version};
+
+    #[test]
+    fn primed_tnt_uses_a_fresh_vanilla_style_uuid() {
+        let a = PrimedTnt::new(BlockPos::new(1, 2, 3));
+        let b = PrimedTnt::new(BlockPos::new(1, 2, 3));
+        assert_ne!(a.get_uuid(), b.get_uuid());
+        assert_eq!(a.get_uuid().get_version(), Some(Version::Random));
+        assert_eq!(a.get_uuid().get_variant(), Variant::RFC4122);
+        assert_eq!(a.get_uuid(), a.id());
+        assert_eq!(a.get_string_uuid(), a.get_uuid().to_string());
+
+        let fixed = Uuid::parse_str("01234567-89ab-4def-8123-456789abcdef").unwrap();
+        let mut tnt = PrimedTnt::new(BlockPos::new(1, 2, 3));
+        tnt.set_uuid(fixed);
+        assert_eq!(tnt.get_uuid(), fixed);
+        assert_eq!(tnt.get_id(), fixed);
+        assert_eq!(
+            tnt.get_string_uuid(),
+            "01234567-89ab-4def-8123-456789abcdef"
+        );
+    }
+
+    #[test]
+    fn cluster_uses_entity_uuids_for_lookup_and_dedup() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let pos = BlockPos::new(0, 1, 0);
+        cluster.get_or_create_chunk(pos.chunk_pos());
+
+        let first = PrimedTnt::new(pos);
+        let uuid = first.get_uuid();
+        assert!(cluster.add_entity(Box::new(first)));
+        assert!(cluster.get_entity_by_uuid(uuid).is_some());
+        assert!(cluster.entity_by_uuid(uuid).is_some());
+        assert!(cluster.find_entity_by_uuid(uuid).is_some());
+
+        let mut duplicate = PrimedTnt::new(pos);
+        duplicate.set_uuid(uuid);
+        assert!(!cluster.add_entity(Box::new(duplicate)));
+        assert_eq!(cluster.entity_count(), 1);
+
+        assert!(cluster.get_entity_mut_by_uuid(uuid).is_some());
+        assert!(cluster.remove_entity_by_uuid(uuid));
+        assert!(cluster.get_entity_by_uuid(uuid).is_none());
+        assert!(!cluster.remove_entity_by_uuid(uuid));
+    }
 
     #[test]
     fn primed_tnt_spawns_at_vanilla_bottom_center() {

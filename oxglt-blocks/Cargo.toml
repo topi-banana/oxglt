@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 oxglt-core.workspace = true
 oxglt-util.workspace = true
+uuid.workspace = true

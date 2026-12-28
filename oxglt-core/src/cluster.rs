@@ -5,6 +5,7 @@ use oxglt_util::{
     direction::Direction,
     pos::{BlockPos, ChunkPos},
 };
+use uuid::Uuid;
 
 use crate::{
     block::{
@@ -204,6 +205,9 @@ pub struct Cluster<'block, const N: usize> {
     ticking_entities: bool,
     /// Position of the entity currently out of its slot for its tick.
     ticking_entity_pos: Option<BlockPos>,
+    /// UUID of the entity currently out of its slot for its tick; used for
+    /// duplicate-UUID checks while the entity is ticked.
+    ticking_entity_uuid: Option<Uuid>,
     /// `remove_entity` hit [`Cluster::ticking_entity_pos`]: mark the entity
     /// removed when its tick returns.
     ticking_entity_removal: bool,
@@ -235,6 +239,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
             pending_entities: Vec::new(),
             ticking_entities: false,
             ticking_entity_pos: None,
+            ticking_entity_uuid: None,
             ticking_entity_removal: false,
         }
     }
@@ -1216,13 +1221,34 @@ impl<'block, const N: usize> Cluster<'block, N> {
     /// entities may share a position; each is ticked once per tick in
     /// registration order. Entities registered during the entity pass are
     /// queued and first tick on the next pass.
-    pub fn add_entity(&mut self, mut entity: Box<dyn Entity<N>>) {
+    ///
+    /// Like vanilla, an entity whose UUID is already registered is rejected
+    /// and returns `false`. Minimal entities without
+    /// [`EntityData`](crate::entity::EntityData) report the nil UUID and are
+    /// not subject to the duplicate check.
+    pub fn add_entity(&mut self, mut entity: Box<dyn Entity<N>>) -> bool {
+        let uuid = entity.get_uuid();
+        if !uuid.is_nil() && self.is_entity_uuid_registered(uuid) {
+            return false;
+        }
         entity.clear_removed();
         if self.ticking_entities {
             self.pending_entities.push(entity);
         } else {
             self.entities.push(Some(entity));
         }
+        true
+    }
+
+    fn is_entity_uuid_registered(&self, uuid: Uuid) -> bool {
+        if self.ticking_entity_uuid == Some(uuid) {
+            return true;
+        }
+        self.entities
+            .iter()
+            .filter_map(|slot| slot.as_deref())
+            .chain(self.pending_entities.iter().map(|entity| &**entity))
+            .any(|entity| !entity.is_removed() && entity.get_uuid() == uuid)
     }
 
     /// Marks the entity or entities at `pos` removed, like
@@ -1247,6 +1273,97 @@ impl<'block, const N: usize> Cluster<'block, N> {
             // `setRemoved` reaches the same object through the entity list.
             self.ticking_entity_removal = true;
         }
+    }
+
+    /// Marks the entity with `uuid` removed, like `Entity#discard`. Returns
+    /// whether a live entity matched.
+    pub fn remove_entity_by_uuid(&mut self, uuid: Uuid) -> bool {
+        let mut removed = false;
+        for slot in &mut self.entities {
+            if let Some(entity) = slot.as_deref_mut()
+                && !entity.is_removed()
+                && entity.get_uuid() == uuid
+            {
+                entity.set_removed();
+                removed = true;
+            }
+        }
+        for entity in &mut self.pending_entities {
+            if !entity.is_removed() && entity.get_uuid() == uuid {
+                entity.set_removed();
+                removed = true;
+            }
+        }
+        if self.ticking_entity_uuid == Some(uuid) {
+            // The entity is out of its slot for its own tick; vanilla's
+            // `setRemoved` reaches the same object through the entity map.
+            self.ticking_entity_removal = true;
+            removed = true;
+        }
+        removed
+    }
+
+    /// `ServerLevel#getEntity(UUID)` for live entities (registered and
+    /// pending). Removed entities read as absent.
+    pub fn get_entity_by_uuid(&self, uuid: Uuid) -> Option<&dyn Entity<N>> {
+        self.entities
+            .iter()
+            .filter_map(|slot| slot.as_deref())
+            .chain(self.pending_entities.iter().map(|entity| &**entity))
+            .find(|entity| !entity.is_removed() && entity.get_uuid() == uuid)
+    }
+
+    /// Alias for [`Cluster::get_entity_by_uuid`].
+    pub fn entity_by_uuid(&self, uuid: Uuid) -> Option<&dyn Entity<N>> {
+        self.get_entity_by_uuid(uuid)
+    }
+
+    /// Alias for [`Cluster::get_entity_by_uuid`].
+    pub fn find_entity_by_uuid(&self, uuid: Uuid) -> Option<&dyn Entity<N>> {
+        self.get_entity_by_uuid(uuid)
+    }
+
+    /// The entity id is its UUID; alias for [`Cluster::get_entity_by_uuid`].
+    pub fn get_entity_by_id(&self, id: Uuid) -> Option<&dyn Entity<N>> {
+        self.get_entity_by_uuid(id)
+    }
+
+    /// Alias for [`Cluster::get_entity_by_uuid`].
+    pub fn entity_by_id(&self, id: Uuid) -> Option<&dyn Entity<N>> {
+        self.get_entity_by_uuid(id)
+    }
+
+    /// Mutable [`Cluster::get_entity_by_uuid`].
+    pub fn get_entity_mut_by_uuid(&mut self, uuid: Uuid) -> Option<&mut (dyn Entity<N> + '_)> {
+        for slot in &mut self.entities {
+            if let Some(entity) = slot.as_deref_mut()
+                && !entity.is_removed()
+                && entity.get_uuid() == uuid
+            {
+                return Some(entity);
+            }
+        }
+        for entity in &mut self.pending_entities {
+            if !entity.is_removed() && entity.get_uuid() == uuid {
+                return Some(&mut **entity);
+            }
+        }
+        None
+    }
+
+    /// Alias for [`Cluster::get_entity_mut_by_uuid`].
+    pub fn entity_by_uuid_mut(&mut self, uuid: Uuid) -> Option<&mut (dyn Entity<N> + '_)> {
+        self.get_entity_mut_by_uuid(uuid)
+    }
+
+    /// Mutable [`Cluster::get_entity_by_id`].
+    pub fn get_entity_mut_by_id(&mut self, id: Uuid) -> Option<&mut (dyn Entity<N> + '_)> {
+        self.get_entity_mut_by_uuid(id)
+    }
+
+    /// Alias for [`Cluster::remove_entity_by_uuid`].
+    pub fn remove_entity_by_id(&mut self, id: Uuid) -> bool {
+        self.remove_entity_by_uuid(id)
     }
 
     /// The live entity at `pos`, without creating one. Removed entities read
@@ -1402,12 +1519,14 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 // whole cluster while the rest of the list stays reachable.
                 let mut entity = self.entities[i].take().unwrap();
                 self.ticking_entity_pos = Some(pos);
+                self.ticking_entity_uuid = Some(entity.get_uuid());
                 entity.common_tick();
                 entity.tick(EntityTickArgs {
                     cluster: self,
                     position: &pos,
                 });
                 self.ticking_entity_pos = None;
+                self.ticking_entity_uuid = None;
 
                 // Removals that could not reach the entity while it was out:
                 // `remove_entity` at its position, or its chunk being unloaded.
