@@ -15,6 +15,11 @@ impl ChunkPos {
         pos.chunk_pos()
     }
 
+    /// `ChunkPos.containing(BlockPos)`.
+    pub const fn containing(pos: BlockPos) -> Self {
+        pos.chunk_pos()
+    }
+
     pub const fn min_block_x(&self) -> i32 {
         self.x << 4
     }

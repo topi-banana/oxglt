@@ -8,15 +8,16 @@
 //! fuse (10..=29 ticks).
 
 use alloc::{boxed::Box, vec::Vec};
+use core::ops::{Deref, DerefMut};
 use oxglt_core::{
     block::{
         Block, ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, PushReaction,
         UPDATE_CLIENTS, UPDATE_NEIGHBORS,
     },
     cluster::Cluster,
-    entity::{Entity, EntityTickArgs},
+    entity::{Entity, EntityData, EntityDimensions, EntityTickArgs, MoveSimulationType},
 };
-use oxglt_util::{blockstate::BlockState, pos::BlockPos};
+use oxglt_util::{blockstate::BlockState, math::Vec3, pos::BlockPos};
 
 use crate::note_block::{NOTE_BLOCK_BASE, NOTE_BLOCK_COUNT};
 
@@ -365,11 +366,20 @@ impl<const N: usize> Block<N> for TntBlock {
     }
 }
 
-/// `PrimedTnt`: the primed TNT entity. It counts its fuse down every tick and
-/// explodes when the fuse reaches zero.
+/// `PrimedTnt.DEFAULT_EXPLOSION_POWER` etc.; the entity type dimensions are
+/// `EntityType.Builder.sized(0.98F, 0.98F).eyeHeight(0.15F)`.
+pub fn dimensions() -> EntityDimensions {
+    EntityDimensions::fixed(0.98, 0.98).with_eye_height(0.15)
+}
+
+/// `PrimedTnt`: the primed TNT entity. Its spatial state is the vanilla
+/// `Entity` base state (`EntityData`), including double-precision position,
+/// previous-tick coordinates, chunk position, AABB, velocity and collision
+/// flags. It counts its fuse down every tick and explodes when the fuse
+/// reaches zero.
 #[derive(Debug, Clone, Copy)]
 pub struct PrimedTnt {
-    pos: BlockPos,
+    base: EntityData,
     removed: bool,
     fuse: i32,
     explosion_power: f32,
@@ -377,21 +387,50 @@ pub struct PrimedTnt {
     used_portal: bool,
 }
 
+impl Deref for PrimedTnt {
+    type Target = EntityData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl DerefMut for PrimedTnt {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.base
+    }
+}
+
 impl PrimedTnt {
-    /// `new PrimedTnt(level, x, y, z, owner)`.
+    /// `new PrimedTnt(level, x, y, z, owner)` placed at the block's bottom
+    /// center, like `TntBlock#prime`: `(x + 0.5, y, z + 0.5)`.
     pub fn new(pos: BlockPos) -> Self {
-        Self {
-            pos,
+        Self::new_at_pos(Vec3::at_bottom_center_of(pos))
+    }
+
+    /// `new PrimedTnt(level, x, y, z, owner)` with explicit double position.
+    pub fn new_at(x: f64, y: f64, z: f64) -> Self {
+        Self::new_at_pos(Vec3::new(x, y, z))
+    }
+
+    fn new_at_pos(position: Vec3) -> Self {
+        let mut tnt = Self {
+            base: EntityData::new(dimensions()),
             removed: false,
             fuse: DEFAULT_FUSE,
             explosion_power: DEFAULT_EXPLOSION_POWER,
             block_state: TNT_DEFAULT_STATE,
             used_portal: false,
-        }
-    }
-
-    pub const fn pos(&self) -> BlockPos {
-        self.pos
+        };
+        tnt.base.set_position(position);
+        // `PrimedTnt` constructor: `this.setDeltaMovement(-sin(rot) * 0.02,
+        // 0.2F, -cos(rot) * 0.02)`. With no RandomSource in core, `new`
+        // chooses the canonical zero angle; callers needing variation can
+        // override the velocity with `set_delta_movement`.
+        tnt.base.set_delta_movement_xyz(-0.0, 0.2_f32 as f64, -0.02);
+        tnt.base.set_old_pos_xyz(position);
+        tnt.base.set_requires_precise_position(false);
+        tnt
     }
 
     /// `PrimedTnt#getFuse`.
@@ -429,11 +468,25 @@ impl PrimedTnt {
     pub fn set_used_portal(&mut self, used: bool) {
         self.used_portal = used;
     }
+
+    /// `PrimedTnt#getMoveSimulationType`.
+    pub const fn get_move_simulation_type(&self) -> MoveSimulationType {
+        MoveSimulationType::ServerAndClient
+    }
+
+    /// Alias for [`PrimedTnt::get_move_simulation_type`].
+    pub const fn move_simulation_type(&self) -> MoveSimulationType {
+        MoveSimulationType::ServerAndClient
+    }
 }
 
 impl<const N: usize> Entity<N> for PrimedTnt {
-    fn pos(&self) -> BlockPos {
-        self.pos
+    fn entity_state(&self) -> Option<&EntityData> {
+        Some(&self.base)
+    }
+
+    fn entity_state_mut(&mut self) -> Option<&mut EntityData> {
+        Some(&mut self.base)
     }
 
     fn is_removed(&self) -> bool {
@@ -452,14 +505,332 @@ impl<const N: usize> Entity<N> for PrimedTnt {
         self
     }
 
+    fn get_move_simulation_type(&self) -> MoveSimulationType {
+        MoveSimulationType::ServerAndClient
+    }
+
     fn tick(&mut self, args: EntityTickArgs<'_, '_, N>) {
         let fuse = self.fuse - 1;
         self.fuse = fuse;
         if fuse <= 0 {
-            args.cluster.remove_entity(self.pos);
+            args.cluster.remove_entity(self.base.pos());
             self.removed = true;
-            explode_at(args.cluster, self.pos, self.explosion_power);
+            explode_at(args.cluster, self.base.pos(), self.explosion_power);
         }
+        self.base.set_requires_precise_position(
+            self.base.horizontal_collision || self.base.vertical_collision,
+        );
+    }
+}
+
+/// Inherent accessors forwarded to the embedded [`EntityData`]. Keeping these
+/// inherent means callers do not have to import the `Entity` trait and cannot
+/// hit const-generic inference ambiguities.
+impl PrimedTnt {
+    pub fn position(&self) -> Vec3 {
+        self.base.position()
+    }
+
+    pub fn pos(&self) -> BlockPos {
+        self.base.pos()
+    }
+
+    pub fn block_position(&self) -> BlockPos {
+        self.base.block_position()
+    }
+
+    pub fn chunk_position(&self) -> oxglt_util::pos::ChunkPos {
+        self.base.chunk_position()
+    }
+
+    pub fn xo(&self) -> f64 {
+        self.base.xo()
+    }
+
+    pub fn yo(&self) -> f64 {
+        self.base.yo()
+    }
+
+    pub fn zo(&self) -> f64 {
+        self.base.zo()
+    }
+
+    pub fn get_x(&self) -> f64 {
+        self.base.get_x()
+    }
+
+    pub fn get_y(&self) -> f64 {
+        self.base.get_y()
+    }
+
+    pub fn get_z(&self) -> f64 {
+        self.base.get_z()
+    }
+
+    pub fn get_block_x(&self) -> i32 {
+        self.base.get_block_x()
+    }
+
+    pub fn get_block_y(&self) -> i32 {
+        self.base.get_block_y()
+    }
+
+    pub fn get_block_z(&self) -> i32 {
+        self.base.get_block_z()
+    }
+
+    pub fn get_x_progress(&self, progress: f64) -> f64 {
+        self.base.get_x_progress(progress)
+    }
+
+    pub fn get_y_progress(&self, progress: f64) -> f64 {
+        self.base.get_y_progress(progress)
+    }
+
+    pub fn get_z_progress(&self, progress: f64) -> f64 {
+        self.base.get_z_progress(progress)
+    }
+
+    pub fn get_eye_y(&self) -> f64 {
+        self.base.get_eye_y()
+    }
+
+    pub fn get_eye_position(&self) -> Vec3 {
+        self.base.get_eye_position()
+    }
+
+    pub fn get_eye_position_partial(&self, partial_tick: f32) -> Vec3 {
+        self.base.get_eye_position_partial(partial_tick)
+    }
+
+    pub fn get_position_partial(&self, partial_tick: f32) -> Vec3 {
+        self.base.get_position_partial(partial_tick)
+    }
+
+    pub fn get_position(&self, partial_tick: f32) -> Vec3 {
+        self.base.get_position(partial_tick)
+    }
+
+    pub fn make_bounding_box(&self) -> oxglt_util::math::AABB {
+        self.base.make_bounding_box()
+    }
+
+    pub fn make_bounding_box_at(&self, position: Vec3) -> oxglt_util::math::AABB {
+        self.base.make_bounding_box_at(position)
+    }
+
+    pub fn bounding_box(&self) -> oxglt_util::math::AABB {
+        self.base.bounding_box()
+    }
+
+    pub fn get_bounding_box(&self) -> oxglt_util::math::AABB {
+        self.base.get_bounding_box()
+    }
+
+    pub fn bb(&self) -> oxglt_util::math::AABB {
+        self.base.bb()
+    }
+
+    pub fn get_interpolated_bounding_box(&self, partial_ticks: f32) -> oxglt_util::math::AABB {
+        self.base.get_interpolated_bounding_box(partial_ticks)
+    }
+
+    pub fn bb_width(&self) -> f32 {
+        self.base.bb_width()
+    }
+
+    pub fn bb_height(&self) -> f32 {
+        self.base.bb_height()
+    }
+
+    pub fn get_bb_width(&self) -> f32 {
+        self.base.get_bb_width()
+    }
+
+    pub fn get_bb_height(&self) -> f32 {
+        self.base.get_bb_height()
+    }
+
+    pub fn dimensions(&self) -> EntityDimensions {
+        self.base.dimensions
+    }
+
+    pub fn get_dimensions(&self) -> EntityDimensions {
+        self.base.get_dimensions()
+    }
+
+    pub fn get_eye_height(&self) -> f32 {
+        self.base.get_eye_height()
+    }
+
+    pub fn get_delta_movement(&self) -> Vec3 {
+        self.base.get_delta_movement()
+    }
+
+    pub fn delta_movement(&self) -> Vec3 {
+        self.base.delta_movement()
+    }
+
+    pub fn on_ground(&self) -> bool {
+        self.base.on_ground()
+    }
+
+    pub fn is_on_ground(&self) -> bool {
+        self.base.is_on_ground()
+    }
+
+    pub fn horizontal_collision(&self) -> bool {
+        self.base.horizontal_collision()
+    }
+
+    pub fn vertical_collision(&self) -> bool {
+        self.base.vertical_collision()
+    }
+
+    pub fn vertical_collision_below(&self) -> bool {
+        self.base.vertical_collision_below()
+    }
+
+    pub fn minor_horizontal_collision(&self) -> bool {
+        self.base.minor_horizontal_collision()
+    }
+
+    pub fn get_requires_precise_position(&self) -> bool {
+        self.base.get_requires_precise_position()
+    }
+
+    pub fn requires_precise_position(&self) -> bool {
+        self.base.requires_precise_position()
+    }
+
+    pub fn tick_count(&self) -> i32 {
+        self.base.tick_count()
+    }
+
+    pub fn can_simulate_movement(&self) -> bool {
+        true
+    }
+
+    pub fn set_position(&mut self, position: Vec3) {
+        self.base.set_position(position);
+    }
+
+    pub fn set_pos(&mut self, position: Vec3) {
+        self.base.set_pos(position);
+    }
+
+    pub fn set_pos_xyz(&mut self, x: f64, y: f64, z: f64) {
+        self.base.set_pos_xyz(x, y, z);
+    }
+
+    pub fn set_position_xyz(&mut self, x: f64, y: f64, z: f64) {
+        self.base.set_position_xyz(x, y, z);
+    }
+
+    pub fn set_pos_raw(&mut self, x: f64, y: f64, z: f64) {
+        self.base.set_pos_raw(x, y, z);
+    }
+
+    pub fn set_position_raw(&mut self, x: f64, y: f64, z: f64) {
+        self.base.set_position_raw(x, y, z);
+    }
+
+    pub fn set_pos_raw_vec(&mut self, position: Vec3) {
+        self.base.set_pos_raw_vec(position);
+    }
+
+    pub fn reapply_position(&mut self) {
+        self.base.reapply_position();
+    }
+
+    pub fn set_bounding_box(&mut self, bb: oxglt_util::math::AABB) {
+        self.base.set_bounding_box(bb);
+    }
+
+    pub fn set_delta_movement(&mut self, delta_movement: Vec3) {
+        self.base.set_delta_movement(delta_movement);
+    }
+
+    pub fn set_delta_movement_xyz(&mut self, x: f64, y: f64, z: f64) {
+        self.base.set_delta_movement_xyz(x, y, z);
+    }
+
+    pub fn add_delta_movement(&mut self, momentum: Vec3) {
+        self.base.add_delta_movement(momentum);
+    }
+
+    pub fn add_delta_movement_xyz(&mut self, x: f64, y: f64, z: f64) {
+        self.base.add_delta_movement_xyz(x, y, z);
+    }
+
+    pub fn push(&mut self, impulse: Vec3) {
+        self.base.push(impulse);
+    }
+
+    pub fn set_on_ground(&mut self, on_ground: bool) {
+        self.base.set_on_ground(on_ground);
+    }
+
+    pub fn set_on_ground_with_movement(&mut self, on_ground: bool, movement: Vec3) {
+        self.base.set_on_ground_with_movement(on_ground, movement);
+    }
+
+    pub fn set_on_ground_with_movement_and_collision(
+        &mut self,
+        on_ground: bool,
+        horizontal_collision: bool,
+        movement: Vec3,
+    ) {
+        self.base.set_on_ground_with_movement_and_collision(
+            on_ground,
+            horizontal_collision,
+            movement,
+        );
+    }
+
+    pub fn set_horizontal_collision(&mut self, value: bool) {
+        self.base.set_horizontal_collision(value);
+    }
+
+    pub fn set_vertical_collision(&mut self, value: bool) {
+        self.base.set_vertical_collision(value);
+    }
+
+    pub fn set_vertical_collision_below(&mut self, value: bool) {
+        self.base.set_vertical_collision_below(value);
+    }
+
+    pub fn set_minor_horizontal_collision(&mut self, value: bool) {
+        self.base.set_minor_horizontal_collision(value);
+    }
+
+    pub fn set_requires_precise_position(&mut self, requires_precise_position: bool) {
+        self.base
+            .set_requires_precise_position(requires_precise_position);
+    }
+
+    pub fn set_old_pos(&mut self) {
+        self.base.set_old_pos();
+    }
+
+    pub fn set_old_pos_xyz(&mut self, position: Vec3) {
+        self.base.set_old_pos_xyz(position);
+    }
+
+    pub fn set_old_pos_and_rot(&mut self) {
+        self.base.set_old_pos_and_rot();
+    }
+
+    pub fn common_tick(&mut self) {
+        self.base.common_tick();
+    }
+
+    pub fn set_eye_height(&mut self, eye_height: f32) {
+        self.base.set_eye_height(eye_height);
+    }
+
+    pub fn set_dimensions(&mut self, dimensions: EntityDimensions) {
+        self.base.set_dimensions(dimensions);
     }
 }
 
@@ -785,5 +1156,63 @@ mod tests {
             assert_eq!(c.get_block_state(pos(x, y + dy, z)), Some(SLIME));
         }
         assert!(primed_tnt_at(&c, pos(-1, y, 0)).is_some());
+    }
+}
+
+#[cfg(test)]
+mod entity_state_tests {
+    use super::*;
+    use oxglt_core::entity::MoveSimulationType;
+    use oxglt_core::palette::Palette;
+
+    #[test]
+    fn primed_tnt_spawns_at_vanilla_bottom_center() {
+        let pos = BlockPos::new(3, 64, -2);
+        let tnt = PrimedTnt::new(pos);
+        assert_eq!(tnt.position(), Vec3::new(3.5, 64.0, -1.5));
+        assert_eq!(tnt.pos(), pos);
+        assert_eq!(tnt.chunk_position(), pos.chunk_pos());
+        assert_eq!((tnt.xo(), tnt.yo(), tnt.zo()), (3.5, 64.0, -1.5));
+        assert_eq!(tnt.get_bb_width(), 0.98);
+        assert_eq!(tnt.get_bb_height(), 0.98);
+        assert_eq!(tnt.get_eye_height(), 0.15);
+        let half = (0.98_f32 / 2.0) as f64;
+        let height = 0.98_f32 as f64;
+        assert_eq!(
+            tnt.bounding_box(),
+            oxglt_util::math::AABB::new(
+                3.5 - half,
+                64.0,
+                -1.5 - half,
+                3.5 + half,
+                64.0 + height,
+                -1.5 + half
+            )
+        );
+        assert_eq!(tnt.get_delta_movement().y, 0.2_f32 as f64);
+        assert_eq!(
+            tnt.get_move_simulation_type(),
+            MoveSimulationType::ServerAndClient
+        );
+        assert_eq!(tnt.position(), PrimedTnt::new(pos).position());
+    }
+
+    #[test]
+    fn cluster_tick_snapshots_old_position_and_tnt_updates_precise_flag() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let pos = BlockPos::new(0, 1, 0);
+        cluster.get_or_create_chunk(pos.chunk_pos());
+
+        let mut tnt = PrimedTnt::new(pos);
+        tnt.set_position(Vec3::new(0.25, 1.0, 0.75));
+        tnt.set_horizontal_collision(true);
+        cluster.add_entity(Box::new(tnt));
+        cluster.tick();
+        let tnt = primed_tnt_at(&cluster, pos).unwrap();
+        assert_eq!((tnt.xo(), tnt.yo(), tnt.zo()), (0.25, 1.0, 0.75));
+        assert!(tnt.requires_precise_position());
+        assert_eq!(tnt.tick_count(), 1);
     }
 }

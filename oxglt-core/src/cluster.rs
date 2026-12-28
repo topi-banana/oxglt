@@ -367,12 +367,12 @@ impl<'block, const N: usize> Cluster<'block, N> {
             .iter_mut()
             .filter_map(|slot| slot.as_deref_mut())
         {
-            if entity.pos().chunk_pos() == pos {
+            if entity.chunk_position() == pos {
                 entity.set_removed();
             }
         }
         for entity in &mut self.pending_entities {
-            if entity.pos().chunk_pos() == pos {
+            if entity.chunk_position() == pos {
                 entity.set_removed();
             }
         }
@@ -1402,6 +1402,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
                 // whole cluster while the rest of the list stays reachable.
                 let mut entity = self.entities[i].take().unwrap();
                 self.ticking_entity_pos = Some(pos);
+                entity.common_tick();
                 entity.tick(EntityTickArgs {
                     cluster: self,
                     position: &pos,
@@ -1410,8 +1411,8 @@ impl<'block, const N: usize> Cluster<'block, N> {
 
                 // Removals that could not reach the entity while it was out:
                 // `remove_entity` at its position, or its chunk being unloaded.
-                let deferred_removal =
-                    self.ticking_entity_removal || !self.chunks.contains_key(&pos.chunk_pos());
+                let deferred_removal = self.ticking_entity_removal
+                    || !self.chunks.contains_key(&entity.chunk_position());
                 self.ticking_entity_removal = false;
                 if deferred_removal {
                     entity.set_removed();
