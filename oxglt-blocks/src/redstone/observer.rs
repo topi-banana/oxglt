@@ -6,8 +6,8 @@
 
 use oxglt_core::{
     block::{
-        Block, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, SignalArgs, UPDATE_CLIENTS,
-        UPDATE_KNOWN_SHAPE, UpdateShapeArgs,
+        Block, FaceSturdyArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs, SignalArgs,
+        UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
@@ -142,6 +142,12 @@ impl<const N: usize> Block<N> for ObserverBlock {
     /// `Blocks.OBSERVER` registers `.instrument(NoteBlockInstrument.BASEDRUM)`.
     fn instrument(&self, _state: BlockState) -> oxglt_core::block::NoteBlockInstrument {
         oxglt_core::block::NoteBlockInstrument::Basedrum
+    }
+
+    /// The observer is a full cube, so all six faces are full supports even
+    /// though `.isRedstoneConductor(Blocks::never)` keeps it non-conductive.
+    fn is_face_sturdy(&self, _args: FaceSturdyArgs<'_, N>) -> bool {
+        true
     }
 
     fn get_signal(&self, args: SignalArgs<'_, N>) -> i32 {

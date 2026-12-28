@@ -52,6 +52,13 @@ world.setBlock(4, 1, 1, "stone");
 world.setBlock(4, 2, 1, "redstone_torch");
 world.setBlock(5, 1, 1, "observer[facing=up]");
 
+// Glass panes between the back-row full blocks, connecting to both sturdy
+// neighbours; the top centre pane is waterlogged.
+for (const x of [-4, -2, 0, 4]) {
+  world.setBlock(x, 1, -2, "glass_pane");
+  world.setBlock(x, 2, -2, x === 0 ? "glass_pane[waterlogged=true]" : "glass_pane");
+}
+
 // Let the wire, repeater and comparator settle.
 world.tick(4);
 console.log("repeater:", world.getBlock(-3, 1, 1));

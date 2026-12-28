@@ -6,6 +6,7 @@
 //! used by the CLI and GUI demo (`stone`, `oak_planks`, `bricks`) plus the
 //! translucent non-conductive `tinted_glass` stand-in.
 
+use oxglt_blocks::glass_pane::is_glass_pane;
 use oxglt_blocks::note_block::is_note_block;
 use oxglt_blocks::piston::{HONEY, SLIME, is_piston_base, is_piston_head};
 use oxglt_blocks::redstone::observer::is_observer;
@@ -46,6 +47,11 @@ pub fn is_opaque_cube(state: BlockState) -> bool {
 /// Whether a full-cube block has translucent/semi-transparent rendering.
 pub fn is_translucent_full_cube(state: BlockState) -> bool {
     state == TINTED_GLASS || state == SLIME || state == HONEY
+}
+
+/// Whether a state should be drawn in the back-to-front translucent pass.
+pub fn is_translucent(state: BlockState) -> bool {
+    is_translucent_full_cube(state) || is_glass_pane(state)
 }
 
 /// Whether a state is one of the full cubes (including translucent ones).

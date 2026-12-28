@@ -92,10 +92,17 @@ returns the canonical form.
 | `moving_piston` | `facing` (6 directions), `type=normal\|sticky` |
 | `note_block` | `instrument=...` (27 instruments), `powered=true\|false`, `note=0..24` |
 | `tnt` | `unstable=true\|false` |
+| `glass_pane` (alias `pane`) | `north`, `east`, `south`, `west` (booleans), `waterlogged=true\|false` |
 
 Examples: `"stone"`, `"sticky_piston[facing=east]"`,
 `"observer[facing=up]"`, `"repeater[facing=west,delay=2]"`,
-`"redstone_wire[north=side,power=15]"`.
+`"redstone_wire[north=side,power=15]"`,
+`"glass_pane[waterlogged=true]"`.
+
+Glass panes connect automatically to sturdy horizontal neighbours and other
+panes when placed or when neighbours change, and render with vanilla-style
+multipart geometry and translucency (built-in models plus resource-pack
+`glass_pane.json` multipart / sprite-object texture overrides).
 
 ### Renderer
 

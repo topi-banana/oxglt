@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 use oxglt_blocks::{
     NoteBlockInstrument,
+    glass_pane::{GlassPaneState, glass_pane_state, is_glass_pane},
     note_block::{
         is_note_block, note_block_instrument, note_block_note, note_block_powered, note_block_state,
     },
@@ -109,6 +110,15 @@ pub(crate) fn parse_block_state(input: &str) -> Result<BlockState, String> {
             finish(name, props)?;
             REDSTONE_BLOCK_STATE
         }
+        "glass_pane" | "pane" => {
+            let north = take_bool(&mut props, name, "north", false)?;
+            let east = take_bool(&mut props, name, "east", false)?;
+            let south = take_bool(&mut props, name, "south", false)?;
+            let west = take_bool(&mut props, name, "west", false)?;
+            let waterlogged = take_bool(&mut props, name, "waterlogged", false)?;
+            finish(name, props)?;
+            glass_pane_state(north, east, south, west, waterlogged)
+        }
         "redstone_wire" | "wire" | "redstone_dust" => {
             let north = take_side(&mut props, name, "north", RedstoneSide::None)?;
             let east = take_side(&mut props, name, "east", RedstoneSide::None)?;
@@ -202,7 +212,7 @@ pub(crate) fn parse_block_state(input: &str) -> Result<BlockState, String> {
         }
         other => {
             return Err(format!(
-                "unknown block '{other}' (expected stone, oak_planks, bricks, tinted_glass, slime_block, honey_block, redstone_block, redstone_wire, redstone_torch, redstone_wall_torch, repeater, comparator, observer, piston, sticky_piston, piston_head, moving_piston, note_block, tnt or air)"
+                "unknown block '{other}' (expected stone, oak_planks, bricks, tinted_glass, slime_block, honey_block, redstone_block, glass_pane, redstone_wire, redstone_torch, redstone_wall_torch, repeater, comparator, observer, piston, sticky_piston, piston_head, moving_piston, note_block, tnt or air)"
             ));
         }
     };
@@ -416,6 +426,15 @@ pub(crate) fn format_block_state(state: BlockState) -> String {
     if state == REDSTONE_BLOCK_STATE {
         return "redstone_block".to_string();
     }
+    if is_glass_pane(state) {
+        let pane = GlassPaneState::decode(state);
+        let _ = write!(
+            out,
+            "glass_pane[north={},east={},south={},west={},waterlogged={}]",
+            pane.north, pane.east, pane.south, pane.west, pane.waterlogged
+        );
+        return out;
+    }
     if is_wire(state) {
         let wire = WireState::decode(state);
         let _ = write!(
@@ -543,6 +562,9 @@ mod tests {
             "slime_block",
             "honey_block",
             "redstone_block",
+            "glass_pane",
+            "glass_pane[north=true,east=false,south=true,west=true,waterlogged=true]",
+            "pane",
             "sticky_piston[facing=east]",
             "piston[facing=down,extended=true]",
             "observer[facing=up]",
@@ -594,6 +616,11 @@ mod tests {
         );
         let tnt = parse_block_state("tnt").unwrap();
         assert_eq!(format_block_state(tnt), "tnt[unstable=false]");
+        let pane = parse_block_state("glass_pane").unwrap();
+        assert_eq!(
+            format_block_state(pane),
+            "glass_pane[north=false,east=false,south=false,west=false,waterlogged=false]"
+        );
     }
 
     #[test]
@@ -613,6 +640,9 @@ mod tests {
             "note_block[instrument=kazoo]",
             "note_block[note=25]",
             "tnt[unstable=maybe]",
+            "glass_pane[north=maybe]",
+            "glass_pane[waterlogged=maybe]",
+            "glass_pane[facing=north]",
         ] {
             assert!(parse_block_state(bad).is_err(), "should reject {bad:?}");
         }

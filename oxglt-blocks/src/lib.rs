@@ -2,11 +2,21 @@
 
 extern crate alloc;
 
+pub mod glass_pane;
 pub mod note_block;
 pub mod piston;
 pub mod redstone;
 pub mod tnt;
 
+pub use glass_pane::{
+    DEFAULT_GLASS_PANE_STATE, GLASS_PANE, GLASS_PANE_BASE, GLASS_PANE_BLOCK, GLASS_PANE_COUNT,
+    GLASS_PANE_DEFAULT_STATE, GLASS_PANE_EXPLOSION_RESISTANCE, GLASS_PANE_INSTRUMENT,
+    GLASS_PANE_STATE, GLASS_PANE_STRENGTH, GlassPane, GlassPaneBlock, GlassPaneState,
+    IronBarsBlock, attaches_to, connects_to_neighbor, glass_pane_east, glass_pane_north,
+    glass_pane_side, glass_pane_south, glass_pane_state, glass_pane_waterlogged, glass_pane_west,
+    glass_pane_with_connection, glass_pane_with_east, glass_pane_with_north, glass_pane_with_south,
+    glass_pane_with_waterlogged, glass_pane_with_west, is_glass_pane,
+};
 pub use note_block::{
     DEFAULT_INSTRUMENT, INSTRUMENT_COUNT, NOTE_BLOCK, NOTE_BLOCK_BASE, NOTE_BLOCK_COUNT,
     NOTE_BLOCK_DEFAULT_STATE, NOTE_BLOCK_STATE, NOTE_COUNT, NOTE_VOLUME, NoteBlock,
@@ -37,4 +47,5 @@ pub fn register<const N: usize>(palette: &mut oxglt_core::palette::Palette<'_, N
     piston::register(palette);
     note_block::register(palette);
     tnt::register(palette);
+    glass_pane::register(palette);
 }

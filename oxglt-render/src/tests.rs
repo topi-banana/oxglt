@@ -433,6 +433,131 @@ fn translucent_blocks_render() {
 }
 
 #[test]
+fn glass_pane_renders_translucent_with_connections_and_pack_multipart() {
+    use oxglt_blocks::glass_pane::{GLASS_PANE_DEFAULT_STATE, glass_pane_state, is_glass_pane};
+
+    assert!(is_glass_pane(GLASS_PANE_DEFAULT_STATE));
+    assert!(!crate::blocks::is_opaque_cube(GLASS_PANE_DEFAULT_STATE));
+    assert!(!crate::blocks::is_full_cube(GLASS_PANE_DEFAULT_STATE));
+    assert!(crate::blocks::is_translucent(GLASS_PANE_DEFAULT_STATE));
+    assert!(crate::model::is_known_state(GLASS_PANE_DEFAULT_STATE));
+    assert!(crate::model::state_model(GLASS_PANE_DEFAULT_STATE).is_none());
+
+    let pane_states = crate::model::renderable_states()
+        .into_iter()
+        .filter(|state| is_glass_pane(*state))
+        .count();
+    assert_eq!(pane_states, 32);
+    for name in crate::model::PANE_COMPONENT_MODELS {
+        assert!(
+            crate::model::resolve_model(None, name).is_some(),
+            "missing built-in glass pane model {name}"
+        );
+    }
+
+    let renderer = crate::render::Renderer::new(None, None);
+    assert_eq!(renderer.scene.pane_models.len(), 32);
+    assert!(
+        !renderer
+            .scene
+            .model_faces("block/glass_pane_post")
+            .is_empty()
+    );
+    assert!(renderer.scene.texture("minecraft:block/glass").is_some());
+    assert!(
+        renderer
+            .scene
+            .texture("minecraft:block/glass_pane_top")
+            .is_some()
+    );
+
+    // Put a pane directly in front of the stone block. The glass texture's
+    // centre is transparent, so the centre ray still shows the stone, while
+    // the edge/frame pixels blend glass over it.
+    let background = test_cluster();
+    let base_image = render_test(&background, None);
+    let mut with_pane = Cluster::new(palette());
+    with_pane.set_block_state(BlockPos::new(0, 0, 0), STONE);
+    with_pane.set_block_state(BlockPos::new(0, 0, 1), GLASS_PANE_DEFAULT_STATE);
+    let pane_image = render_test(&with_pane, None);
+    assert_ne!(base_image, pane_image, "pane geometry should be visible");
+    assert_eq!(
+        pane_image.pixel(32, 32),
+        base_image.pixel(32, 32),
+        "the transparent pane centre should reveal the block behind it"
+    );
+    let changed = pane_image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base_image.rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed > 8,
+        "expected visible glass edge pixels, got {changed}"
+    );
+
+    // Arms change the multipart geometry.
+    let mut connected = Cluster::new(palette());
+    connected.set_block_state(BlockPos::new(0, 0, 0), STONE);
+    connected.set_block_state(
+        BlockPos::new(0, 0, 1),
+        glass_pane_state(true, true, true, true, false),
+    );
+    let connected_image = render_test(&connected, None);
+    assert_ne!(pane_image, connected_image);
+    assert_eq!(
+        connected_image,
+        render_test(&connected, None),
+        "glass pane rendering must be deterministic"
+    );
+
+    // Resource packs select multipart models from `glass_pane.json` and may
+    // use 26.x sprite-object texture entries.
+    let mut pack = ResourcePack::new();
+    pack.insert(
+        "assets/minecraft/blockstates/glass_pane.json",
+        r#"{"multipart":[{"apply":{"model":"block/custom_pane"}}]}"#,
+    );
+    pack.insert(
+        "assets/minecraft/models/block/custom_pane.json",
+        r#"{"parent":"block/cube_all","textures":{"all":{"sprite":"minecraft:block/custom_pane_tex","force_translucent":true}}}"#,
+    );
+    pack.insert(
+        "assets/minecraft/textures/block/custom_pane_tex.png",
+        solid_color_png([20, 40, 230, 255]),
+    );
+    let custom = render_test(&with_pane, Some(&pack));
+    let center = custom.pixel(32, 32);
+    assert!(
+        center[2] > center[0].saturating_mul(2) && center[2] > 90,
+        "expected blue multipart override, got {center:?}"
+    );
+
+    // Conditions in a pack multipart choose parts from the pane properties.
+    let mut conditional = ResourcePack::new();
+    conditional.insert(
+        "assets/minecraft/blockstates/glass_pane.json",
+        r#"{"multipart":[
+            {"apply":{"model":"block/pane_post"}},
+            {"apply":{"model":"block/pane_north"},"when":{"north":"true"}},
+            {"apply":{"model":"block/pane_water"},"when":{"waterlogged":"true"}}
+        ]}"#,
+    );
+    let defs = crate::model::PackBlockstates::load(&conditional);
+    let north = defs.pane_shape_variants(true, false, false, false, false);
+    assert_eq!(north.len(), 2);
+    assert_eq!(north[0].model, "block/pane_post");
+    assert_eq!(north[1].model, "block/pane_north");
+    let waterlogged = defs.pane_shape_variants(false, false, false, false, true);
+    assert_eq!(waterlogged.len(), 2);
+    assert_eq!(waterlogged[1].model, "block/pane_water");
+    assert_eq!(defs.pane_model_names().len(), 3);
+}
+
+#[test]
 fn builtin_piston_models_match_vanilla_face_uv_rotations() {
     let raw = crate::model::resolve_model(None, "block/piston").expect("piston model");
     let body = &raw.elements.as_ref().expect("elements")[0];

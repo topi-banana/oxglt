@@ -39,7 +39,8 @@ bun run build:wasm
 * **Console panel** capturing `console.log/info/warn/error` plus errors with
   cleaned stack traces.
 * **Examples** (flying machine, slime & honey pusher, redstone circuit, block
-  gallery, primed TNT entity, minimal scene) under `src/examples/*.js`.
+  gallery, primed TNT entity, glass pane screen, minimal scene) under
+  `src/examples/*.js`.
 * **Pack uploads** – load a resource pack (`.zip` / client `.jar`) and/or an
   Iris/OptiFine shader pack (`.zip`) from the editor toolbar. Uploaded packs
   become the default for `new Renderer()` in snippets and are applied on the
