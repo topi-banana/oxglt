@@ -541,16 +541,36 @@ impl PrimedTnt {
         self.base.set_uuid(uuid);
     }
 
-    pub fn get_id(&self) -> uuid::Uuid {
+    pub fn get_id(&self) -> i32 {
         self.base.get_id()
     }
 
-    pub fn id(&self) -> uuid::Uuid {
+    pub fn id(&self) -> i32 {
         self.base.id()
     }
 
-    pub fn set_id(&mut self, uuid: uuid::Uuid) {
-        self.base.set_id(uuid);
+    pub fn set_id(&mut self, id: i32) {
+        self.base.set_id(id);
+    }
+
+    pub fn raw_id(&self) -> i32 {
+        self.base.raw_id()
+    }
+
+    pub fn has_assigned_id(&self) -> bool {
+        self.base.has_assigned_id()
+    }
+
+    pub fn get_eid(&self) -> i32 {
+        self.base.get_eid()
+    }
+
+    pub fn eid(&self) -> i32 {
+        self.base.eid()
+    }
+
+    pub fn set_eid(&mut self, id: i32) {
+        self.base.set_eid(id);
     }
 
     pub fn position(&self) -> Vec3 {
@@ -1200,18 +1220,25 @@ mod entity_state_tests {
         assert_ne!(a.get_uuid(), b.get_uuid());
         assert_eq!(a.get_uuid().get_version(), Some(Version::Random));
         assert_eq!(a.get_uuid().get_variant(), Variant::RFC4122);
-        assert_eq!(a.get_uuid(), a.id());
         assert_eq!(a.get_string_uuid(), a.get_uuid().to_string());
 
         let fixed = Uuid::parse_str("01234567-89ab-4def-8123-456789abcdef").unwrap();
         let mut tnt = PrimedTnt::new(BlockPos::new(1, 2, 3));
         tnt.set_uuid(fixed);
         assert_eq!(tnt.get_uuid(), fixed);
-        assert_eq!(tnt.get_id(), fixed);
         assert_eq!(
             tnt.get_string_uuid(),
             "01234567-89ab-4def-8123-456789abcdef"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "Tried to access entity ID before ID assignment")]
+    fn primed_tnt_id_is_unassigned_until_added_to_cluster() {
+        let tnt = PrimedTnt::new(BlockPos::new(1, 2, 3));
+        assert_eq!(tnt.raw_id(), 0);
+        assert!(!tnt.has_assigned_id());
+        let _ = tnt.get_id();
     }
 
     #[test]
@@ -1228,6 +1255,9 @@ mod entity_state_tests {
         assert!(cluster.get_entity_by_uuid(uuid).is_some());
         assert!(cluster.entity_by_uuid(uuid).is_some());
         assert!(cluster.find_entity_by_uuid(uuid).is_some());
+        let id = cluster.get_entity_by_uuid(uuid).unwrap().get_id();
+        assert!(id > 0);
+        assert!(cluster.get_entity_by_id(id).is_some());
 
         let mut duplicate = PrimedTnt::new(pos);
         duplicate.set_uuid(uuid);
@@ -1270,6 +1300,59 @@ mod entity_state_tests {
             MoveSimulationType::ServerAndClient
         );
         assert_eq!(tnt.position(), PrimedTnt::new(pos).position());
+    }
+
+    #[test]
+    fn cluster_numbers_int_entity_ids_like_vanilla() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let pos = BlockPos::new(0, 1, 0);
+        cluster.get_or_create_chunk(pos.chunk_pos());
+
+        let first = PrimedTnt::new(pos);
+        let first_uuid = first.get_uuid();
+        assert!(cluster.add_entity(Box::new(first)));
+        assert_eq!(cluster.get_entity_by_uuid(first_uuid).unwrap().get_id(), 1);
+
+        let second = PrimedTnt::new(pos);
+        let second_uuid = second.get_uuid();
+        assert!(cluster.add_entity(Box::new(second)));
+        assert_eq!(cluster.get_entity_by_uuid(second_uuid).unwrap().get_id(), 2);
+        assert!(cluster.has_entity_with_id(2));
+        assert!(cluster.get_entity_by_id(2).is_some());
+        assert!(cluster.entity_by_id(2).is_some());
+        assert!(cluster.get_entity_mut_by_id(2).is_some());
+
+        // An entity that already has an id (e.g. loaded/recreated) keeps it.
+        let mut explicit = PrimedTnt::new(pos);
+        explicit.set_id(10);
+        let explicit_uuid = explicit.get_uuid();
+        assert!(cluster.add_entity(Box::new(explicit)));
+        assert_eq!(
+            cluster.get_entity_by_uuid(explicit_uuid).unwrap().get_id(),
+            10
+        );
+
+        // Reserve the next counter value, then verify getNextEntityId skips it.
+        let mut reserved = PrimedTnt::new(pos);
+        reserved.set_id(3);
+        assert!(cluster.add_entity(Box::new(reserved)));
+        assert_eq!(cluster.get_next_entity_id(), 4);
+        let auto = PrimedTnt::new(pos);
+        let auto_uuid = auto.get_uuid();
+        assert!(cluster.add_entity(Box::new(auto)));
+        assert_eq!(cluster.get_entity_by_uuid(auto_uuid).unwrap().get_id(), 5);
+
+        // Duplicate integer ids are rejected just like duplicate UUIDs.
+        let mut duplicate_id = PrimedTnt::new(pos);
+        duplicate_id.set_id(5);
+        assert!(!cluster.add_entity(Box::new(duplicate_id)));
+
+        assert!(cluster.remove_entity_by_id(10));
+        assert!(cluster.get_entity_by_id(10).is_none());
+        assert!(!cluster.has_entity_with_id(10));
+        assert!(!cluster.remove_entity_by_id(10));
     }
 
     #[test]
