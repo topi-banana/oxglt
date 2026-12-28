@@ -1,11 +1,21 @@
+use alloc::string::{String, ToString};
 use oxglt_util::{
     math::floor_i32,
     pos::{BlockPos, ChunkPos},
 };
+pub use uuid::Uuid;
 
 use crate::cluster::Cluster;
 
 pub use oxglt_util::math::{AABB, Aabb, BoundingBox, Vec3};
+
+/// `Mth.createInsecureUUID(RandomSource)`: a random RFC 4122 version 4 UUID.
+/// Vanilla generates it from the entity's `RandomSource`; this crate does not
+/// model `RandomSource` yet, so it uses the platform RNG through the `uuid`
+/// crate while preserving the same version and variant bits.
+pub fn create_insecure_uuid() -> Uuid {
+    Uuid::new_v4()
+}
 
 /// `Entity.MoveSimulationType` (26.4.1): which logical sides simulate an
 /// entity's movement.
@@ -121,6 +131,13 @@ impl Default for EntityDimensions {
 /// remain cheaply cloneable.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EntityData {
+    /// `Entity#id`: the integer entity id (eid). Vanilla assigns it from the
+    /// level when the entity is constructed/loaded; `0` means unassigned, and
+    /// [`EntityData::get_id`] rejects it like vanilla's `IllegalStateException`.
+    pub id: i32,
+    /// `Entity#uuid`: the entity's unique identifier. Vanilla initializes it
+    /// to a random version 4 UUID (`Mth.createInsecureUUID`).
+    pub uuid: Uuid,
     /// `Entity#position`: double-precision entity position.
     pub position: Vec3,
     /// `Entity#blockPosition`: cached floor of `position`.
@@ -166,10 +183,20 @@ pub struct EntityData {
 }
 
 impl EntityData {
-    /// Creates the base state like `Entity(EntityType, Level)`: zero position,
-    /// zero block/chunk position and a bounding box built at the origin.
+    /// Creates the base state like `Entity(EntityType, Level)`: a fresh
+    /// version 4 UUID, zero position, zero block/chunk position and a bounding
+    /// box built at the origin.
     pub fn new(dimensions: EntityDimensions) -> Self {
+        Self::new_with_uuid(dimensions, create_insecure_uuid())
+    }
+
+    /// Creates the base state with an explicit UUID, for loading an entity or
+    /// deterministic tests. Vanilla reaches the same state by calling
+    /// [`EntityData::set_uuid`] after construction.
+    pub fn new_with_uuid(dimensions: EntityDimensions, uuid: Uuid) -> Self {
         let mut data = Self {
+            id: 0,
+            uuid,
             position: Vec3::ZERO,
             block_position: BlockPos::new(0, 0, 0),
             chunk_position: ChunkPos::new(0, 0),
@@ -200,6 +227,84 @@ impl EntityData {
         let mut data = Self::new(dimensions);
         data.set_position(position);
         data
+    }
+
+    /// Alias for [`EntityData::new_with_uuid`].
+    pub fn with_uuid(dimensions: EntityDimensions, uuid: Uuid) -> Self {
+        Self::new_with_uuid(dimensions, uuid)
+    }
+
+    /// Creates the base state with an explicit UUID and integer entity id,
+    /// matching an entity loaded into a level.
+    pub fn new_with_uuid_and_id(dimensions: EntityDimensions, uuid: Uuid, id: i32) -> Self {
+        let mut data = Self::new_with_uuid(dimensions, uuid);
+        data.set_id(id);
+        data
+    }
+
+    /// `Entity#getId`: returns the assigned entity id (eid), panicking when
+    /// no id has been assigned yet (`id == 0`) like vanilla's
+    /// `IllegalStateException`.
+    pub fn get_id(&self) -> i32 {
+        if self.id == 0 {
+            panic!("Tried to access entity ID before ID assignment");
+        }
+        self.id
+    }
+
+    /// Alias for [`EntityData::get_id`].
+    pub fn id(&self) -> i32 {
+        self.get_id()
+    }
+
+    /// `Entity#setId`.
+    pub fn set_id(&mut self, id: i32) {
+        self.id = id;
+    }
+
+    /// Raw backing field: `0` means no id has been assigned.
+    pub fn raw_id(&self) -> i32 {
+        self.id
+    }
+
+    /// Whether an entity id other than the unassigned sentinel `0` is set.
+    pub fn has_assigned_id(&self) -> bool {
+        self.id != 0
+    }
+
+    /// Alias for [`EntityData::get_id`] using the eid name.
+    pub fn get_eid(&self) -> i32 {
+        self.get_id()
+    }
+
+    /// Alias for [`EntityData::get_id`].
+    pub fn eid(&self) -> i32 {
+        self.get_id()
+    }
+
+    /// Alias for [`EntityData::set_id`].
+    pub fn set_eid(&mut self, id: i32) {
+        self.set_id(id);
+    }
+
+    /// `Entity#getUUID`.
+    pub fn get_uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    /// Alias for [`EntityData::get_uuid`].
+    pub fn uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    /// `Entity#getStringUUID`: the canonical lowercase hyphenated form.
+    pub fn get_string_uuid(&self) -> String {
+        self.uuid.to_string()
+    }
+
+    /// `Entity#setUUID`.
+    pub fn set_uuid(&mut self, uuid: Uuid) {
+        self.uuid = uuid;
     }
 
     pub fn position(&self) -> Vec3 {
@@ -659,6 +764,71 @@ pub trait Entity<const N: usize> {
         }
     }
 
+    /// `Entity#getUUID`. Minimal entities that do not expose [`EntityData`]
+    /// report the nil UUID.
+    fn get_uuid(&self) -> Uuid {
+        self.entity_state().map_or(Uuid::nil(), |state| state.uuid)
+    }
+
+    /// Alias for [`Entity::get_uuid`].
+    fn uuid(&self) -> Uuid {
+        self.get_uuid()
+    }
+
+    /// `Entity#getStringUUID`.
+    fn get_string_uuid(&self) -> String {
+        self.get_uuid().to_string()
+    }
+
+    /// `Entity#setUUID`.
+    fn set_uuid(&mut self, uuid: Uuid) {
+        if let Some(state) = self.entity_state_mut() {
+            state.set_uuid(uuid);
+        }
+    }
+
+    /// `Entity#getId`: returns the integer entity id (eid). Panics before
+    /// assignment just like vanilla's `IllegalStateException`.
+    fn get_id(&self) -> i32 {
+        match self.entity_state() {
+            Some(state) => state.get_id(),
+            None => panic!("Tried to access entity ID before ID assignment"),
+        }
+    }
+
+    /// Alias for [`Entity::get_id`].
+    fn id(&self) -> i32 {
+        self.get_id()
+    }
+
+    /// `Entity#setId`.
+    fn set_id(&mut self, id: i32) {
+        if let Some(state) = self.entity_state_mut() {
+            state.set_id(id);
+        }
+    }
+
+    /// Raw entity id field without the unassigned check; `0` when unassigned.
+    /// Minimal entities without [`EntityData`] report `0`.
+    fn raw_id(&self) -> i32 {
+        self.entity_state().map_or(0, |state| state.id)
+    }
+
+    /// Alias for [`Entity::get_id`] using the eid name.
+    fn get_eid(&self) -> i32 {
+        self.get_id()
+    }
+
+    /// Alias for [`Entity::get_id`].
+    fn eid(&self) -> i32 {
+        self.get_id()
+    }
+
+    /// Alias for [`Entity::set_id`].
+    fn set_eid(&mut self, id: i32) {
+        self.set_id(id);
+    }
+
     /// `Entity#xo`.
     fn xo(&self) -> f64 {
         self.entity_state().map_or(0.0, |state| state.xo)
@@ -1065,9 +1235,66 @@ pub struct EntityTickArgs<'a, 'block, const N: usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::{Variant, Version};
 
     fn data() -> EntityData {
         EntityData::new(EntityDimensions::fixed(0.98, 0.98).with_eye_height(0.15))
+    }
+
+    #[test]
+    fn constructor_generates_a_fresh_vanilla_uuid() {
+        let a = data();
+        let b = data();
+        assert_ne!(a.get_uuid(), b.get_uuid());
+        assert!(!a.get_uuid().is_nil());
+        assert_eq!(a.get_uuid().get_version(), Some(Version::Random));
+        assert_eq!(a.get_uuid().get_variant(), Variant::RFC4122);
+        assert_eq!(a.get_uuid(), a.uuid());
+        assert_eq!(a.get_string_uuid(), a.get_uuid().to_string());
+    }
+
+    #[test]
+    fn set_uuid_replaces_the_uuid() {
+        let mut a = data();
+        let fixed = Uuid::parse_str("01234567-89ab-4def-8123-456789abcdef").unwrap();
+        a.set_uuid(fixed);
+        assert_eq!(a.get_uuid(), fixed);
+        assert_eq!(a.get_string_uuid(), "01234567-89ab-4def-8123-456789abcdef");
+
+        let mut b = EntityData::new_with_uuid(EntityDimensions::default(), fixed);
+        assert_eq!(b.get_uuid(), fixed);
+        b.set_uuid(a.get_uuid());
+        assert_eq!(b.get_uuid(), fixed);
+    }
+
+    #[test]
+    fn entity_id_is_assigned_from_the_level_and_zero_is_unassigned() {
+        let mut data = data();
+        assert_eq!(data.id, 0);
+        assert_eq!(data.raw_id(), 0);
+        assert!(!data.has_assigned_id());
+        data.set_id(42);
+        assert_eq!(data.get_id(), 42);
+        assert_eq!(data.id(), 42);
+        assert_eq!(data.get_eid(), 42);
+        assert_eq!(data.eid(), 42);
+        assert_eq!(data.raw_id(), 42);
+        assert!(data.has_assigned_id());
+        data.set_eid(7);
+        assert_eq!(data.get_id(), 7);
+
+        let loaded = EntityData::new_with_uuid_and_id(
+            EntityDimensions::default(),
+            Uuid::parse_str("01234567-89ab-4def-8123-456789abcdef").unwrap(),
+            99,
+        );
+        assert_eq!(loaded.get_id(), 99);
+    }
+
+    #[test]
+    #[should_panic(expected = "Tried to access entity ID before ID assignment")]
+    fn get_id_before_assignment_panics_like_vanilla() {
+        let _ = data().get_id();
     }
 
     #[test]

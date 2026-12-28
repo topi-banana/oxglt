@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 oxglt-util.workspace = true
+# `js` selects WebCrypto as the entropy source on wasm32-unknown-unknown; it
+# is target-gated inside `uuid`, so native builds still use `getrandom`.
+uuid = { workspace = true, features = ["js"] }
