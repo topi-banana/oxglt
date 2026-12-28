@@ -982,7 +982,8 @@ fn render_scene<const N: usize>(
             continue;
         };
         let pos = tnt.pos();
-        let base = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
+        let bbox = tnt.bounding_box();
+        let base = Vec3::new(bbox.min_x as f32, bbox.min_y as f32, bbox.min_z as f32);
         queue_range_scaled(
             opaque,
             translucent,
@@ -997,7 +998,7 @@ fn render_scene<const N: usize>(
             model.translucent,
             None,
             pos,
-            0.98,
+            1.0,
             false,
         );
     }

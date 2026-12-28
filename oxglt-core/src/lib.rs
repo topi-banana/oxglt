@@ -9,3 +9,6 @@ pub mod cluster;
 pub mod entity;
 pub mod palette;
 pub mod scheduler;
+
+pub use entity::{Entity, EntityData, EntityDimensions, MoveSimulationType};
+pub use oxglt_util::math::{AABB, Aabb, BoundingBox, Vec3};

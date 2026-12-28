@@ -1,5 +1,8 @@
 use super::chunk::ChunkPos;
-use crate::direction::Direction;
+use crate::{
+    direction::Direction,
+    math::{Vec3, floor_i32},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockPos {
@@ -11,6 +14,16 @@ pub struct BlockPos {
 impl BlockPos {
     pub const fn new(x: i32, y: i32, z: i32) -> Self {
         Self { x, y, z }
+    }
+
+    /// `BlockPos.containing(double, double, double)`.
+    pub fn containing(x: f64, y: f64, z: f64) -> Self {
+        Self::new(floor_i32(x), floor_i32(y), floor_i32(z))
+    }
+
+    /// `BlockPos.containing(Position)` for a `Vec3`.
+    pub fn containing_vec(pos: Vec3) -> Self {
+        Self::containing(pos.x, pos.y, pos.z)
     }
 
     pub const fn x(&self) -> i32 {

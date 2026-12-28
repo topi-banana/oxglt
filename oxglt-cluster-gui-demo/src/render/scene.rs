@@ -453,7 +453,8 @@ pub fn draw_world(
             continue;
         };
         let pos = tnt.pos();
-        let base = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
+        let bbox = tnt.bounding_box();
+        let base = Vec3::new(bbox.min_x as f32, bbox.min_y as f32, bbox.min_z as f32);
         for face in textures.model_faces(&model) {
             queue_face_scaled(
                 &mut queued,
@@ -465,7 +466,7 @@ pub fn draw_world(
                 pos,
                 camera,
                 forward,
-                0.98,
+                1.0,
                 false,
             );
         }
