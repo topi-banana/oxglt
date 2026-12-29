@@ -1,7 +1,13 @@
-use alloc::string::{String, ToString};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use oxglt_util::{
+    blockstate::BlockState,
+    direction::Axis,
     math::floor_i32,
     pos::{BlockPos, ChunkPos},
+    shape::{CollisionContext, Shapes, VoxelShape},
 };
 pub use uuid::Uuid;
 
@@ -35,6 +41,52 @@ impl MoveSimulationType {
     pub const SERVER_AND_CLIENT: Self = Self::ServerAndClient;
     pub const AUTHORITATIVE_SIDE: Self = Self::AuthoritativeSide;
     pub const AUTHORITATIVE_SIDE_AND_SERVER: Self = Self::AuthoritativeSideAndServer;
+}
+
+/// `Entity.MoverType` (26.4.1): the source of an entity movement step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoverType {
+    Self_,
+    Player,
+    Piston,
+    ShulkerBox,
+    Shulker,
+}
+
+impl MoverType {
+    pub const SELF: Self = Self::Self_;
+    pub const PLAYER: Self = Self::Player;
+    pub const PISTON: Self = Self::Piston;
+    pub const SHULKER_BOX: Self = Self::ShulkerBox;
+    pub const SHULKER: Self = Self::Shulker;
+
+    /// `MoverType#isServerAndClientSimulated`.
+    pub const fn is_server_and_client_simulated(self) -> bool {
+        !matches!(self, Self::Self_)
+    }
+}
+
+/// `Entity.MovementEmission`: whether movement emits sounds and/or game events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovementEmission {
+    None,
+    Sounds,
+    Events,
+    All,
+}
+
+impl MovementEmission {
+    pub const fn emits_anything(self) -> bool {
+        self.emits_sounds() || self.emits_events()
+    }
+
+    pub const fn emits_sounds(self) -> bool {
+        matches!(self, Self::Sounds | Self::All)
+    }
+
+    pub const fn emits_events(self) -> bool {
+        matches!(self, Self::Events | Self::All)
+    }
 }
 
 /// `EntityDimensions`: entity width, height and eye height. The attachment
@@ -180,6 +232,24 @@ pub struct EntityData {
     pub tick_count: i32,
     /// `Entity#onGroundNoBlocks`.
     pub on_ground_no_blocks: bool,
+    /// `Entity#stuckSpeedMultiplier`.
+    pub stuck_speed_multiplier: Vec3,
+    /// `Entity#noPhysics`.
+    pub no_physics: bool,
+    /// `Entity#moveDist`.
+    pub move_dist: f32,
+    /// `Entity#flyDist`.
+    pub fly_dist: f32,
+    /// `Entity#fallDistance`.
+    pub fall_distance: f64,
+    /// `Entity#nextStep`.
+    pub next_step: f32,
+    /// `Entity#mainSupportingBlockPos`.
+    pub main_supporting_block_pos: Option<BlockPos>,
+    /// `Entity#pistonDeltas`.
+    pub piston_deltas: [f64; 3],
+    /// `Entity#pistonDeltasGameTime`.
+    pub piston_deltas_game_time: u64,
 }
 
 impl EntityData {
@@ -218,6 +288,15 @@ impl EntityData {
             eye_height: dimensions.eye_height,
             tick_count: 0,
             on_ground_no_blocks: false,
+            stuck_speed_multiplier: Vec3::ZERO,
+            no_physics: false,
+            move_dist: 0.0,
+            fly_dist: 0.0,
+            fall_distance: 0.0,
+            next_step: 1.0,
+            main_supporting_block_pos: None,
+            piston_deltas: [0.0; 3],
+            piston_deltas_game_time: 0,
         };
         data.set_pos_xyz(0.0, 0.0, 0.0);
         data
@@ -240,6 +319,18 @@ impl EntityData {
         let mut data = Self::new_with_uuid(dimensions, uuid);
         data.set_id(id);
         data
+    }
+
+    /// `Entity#move(MoverType, Vec3)` using the base entity defaults (no
+    /// subclass overrides). Entities embedding this state should call
+    /// [`Entity::move_entity`] instead so their overrides are honored.
+    pub fn move_entity<const N: usize>(
+        &mut self,
+        cluster: &mut Cluster<'_, N>,
+        mover_type: MoverType,
+        delta: Vec3,
+    ) {
+        move_entity_impl(&BaseEntityHooks, self, cluster, mover_type, delta);
     }
 
     /// `Entity#getId`: returns the assigned entity id (eid), panicking when
@@ -578,6 +669,9 @@ impl EntityData {
         self.on_ground = on_ground;
         if !on_ground {
             self.on_ground_no_blocks = false;
+            if self.main_supporting_block_pos.is_some() {
+                self.main_supporting_block_pos = None;
+            }
         }
     }
 
@@ -599,7 +693,259 @@ impl EntityData {
         self.horizontal_collision = horizontal_collision;
         if !on_ground {
             self.on_ground_no_blocks = false;
+            if self.main_supporting_block_pos.is_some() {
+                self.main_supporting_block_pos = None;
+            }
         }
+    }
+
+    /// `Entity#setOnGround(boolean)` with the level-dependent supporting block
+    /// update.
+    pub fn set_on_ground_in_cluster<const N: usize>(
+        &mut self,
+        on_ground: bool,
+        cluster: &Cluster<'_, N>,
+    ) {
+        self.on_ground = on_ground;
+        self.check_supporting_block(cluster, on_ground, None);
+    }
+
+    /// `Entity#setOnGroundWithMovement(boolean, Vec3)` with the supporting
+    /// block update.
+    pub fn set_on_ground_with_movement_in_cluster<const N: usize>(
+        &mut self,
+        on_ground: bool,
+        movement: Vec3,
+        cluster: &Cluster<'_, N>,
+    ) {
+        self.set_on_ground_with_movement_and_collision_in_cluster(
+            on_ground,
+            self.horizontal_collision,
+            movement,
+            cluster,
+        );
+    }
+
+    /// `Entity#setOnGroundWithMovement(boolean, boolean, Vec3)` with the
+    /// supporting block update.
+    pub fn set_on_ground_with_movement_and_collision_in_cluster<const N: usize>(
+        &mut self,
+        on_ground: bool,
+        horizontal_collision: bool,
+        movement: Vec3,
+        cluster: &Cluster<'_, N>,
+    ) {
+        self.on_ground = on_ground;
+        self.horizontal_collision = horizontal_collision;
+        self.check_supporting_block(cluster, on_ground, Some(movement));
+    }
+
+    /// `Entity#checkSupportingBlock(boolean, Vec3)`.
+    pub fn check_supporting_block<const N: usize>(
+        &mut self,
+        cluster: &Cluster<'_, N>,
+        on_ground: bool,
+        movement: Option<Vec3>,
+    ) {
+        self.check_supporting_block_with_context(
+            cluster,
+            CollisionContext::empty(),
+            on_ground,
+            movement,
+        );
+    }
+
+    /// Context-aware form of [`EntityData::check_supporting_block`].
+    pub fn check_supporting_block_with_context<const N: usize>(
+        &mut self,
+        cluster: &Cluster<'_, N>,
+        context: CollisionContext,
+        on_ground: bool,
+        movement: Option<Vec3>,
+    ) {
+        if on_ground {
+            let bounding_box = self.bb;
+            let test_area = AABB::new(
+                bounding_box.min_x,
+                bounding_box.min_y - 1.0e-6,
+                bounding_box.min_z,
+                bounding_box.max_x,
+                bounding_box.min_y,
+                bounding_box.max_z,
+            );
+            let mut supporting_block =
+                cluster.find_supporting_block_with_context(context, self.position, test_area);
+            if supporting_block.is_some() || self.on_ground_no_blocks {
+                self.main_supporting_block_pos = supporting_block;
+            } else if let Some(movement) = movement {
+                let on_ground_collision_test_area =
+                    test_area.move_xyz(-movement.x, 0.0, -movement.z);
+                supporting_block = cluster.find_supporting_block_with_context(
+                    context,
+                    self.position,
+                    on_ground_collision_test_area,
+                );
+                self.main_supporting_block_pos = supporting_block;
+            }
+            self.on_ground_no_blocks = supporting_block.is_none();
+        } else {
+            self.on_ground_no_blocks = false;
+            if self.main_supporting_block_pos.is_some() {
+                self.main_supporting_block_pos = None;
+            }
+        }
+    }
+
+    /// Context-aware `setOnGroundWithMovement(boolean, boolean, Vec3)`.
+    pub fn set_on_ground_with_movement_and_collision_in_cluster_with_context<const N: usize>(
+        &mut self,
+        on_ground: bool,
+        horizontal_collision: bool,
+        movement: Vec3,
+        cluster: &Cluster<'_, N>,
+        context: CollisionContext,
+    ) {
+        self.on_ground = on_ground;
+        self.horizontal_collision = horizontal_collision;
+        self.check_supporting_block_with_context(cluster, context, on_ground, Some(movement));
+    }
+
+    /// `Entity#isSupportedBy(BlockPos)`.
+    pub fn is_supported_by(&self, pos: BlockPos) -> bool {
+        self.main_supporting_block_pos == Some(pos)
+    }
+
+    pub fn main_supporting_block_pos(&self) -> Option<BlockPos> {
+        self.main_supporting_block_pos
+    }
+
+    pub fn on_ground_no_blocks(&self) -> bool {
+        self.on_ground_no_blocks
+    }
+
+    /// `Entity#getOnPosLegacy`: `getOnPos(0.2F)`.
+    pub fn get_on_pos_legacy<const N: usize>(&self, cluster: &Cluster<'_, N>) -> BlockPos {
+        self.get_on_pos_offset(cluster, 0.2_f32)
+    }
+
+    /// `Entity#getBlockPosBelowThatAffectsMyMovement`: `getOnPos(0.500001F)`.
+    pub fn get_block_pos_below_that_affects_my_movement<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+    ) -> BlockPos {
+        self.get_on_pos_offset(cluster, 0.500001_f32)
+    }
+
+    /// `Entity#getOnPos()`: `getOnPos(1.0E-5F)`.
+    pub fn get_on_pos<const N: usize>(&self, cluster: &Cluster<'_, N>) -> BlockPos {
+        self.get_on_pos_offset(cluster, 1.0e-5_f32)
+    }
+
+    /// `Entity#getOnPos(float)`.
+    pub fn get_on_pos_offset<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+        offset: f32,
+    ) -> BlockPos {
+        if let Some(on_pos) = self.main_supporting_block_pos {
+            if offset <= 1.0e-5_f32 {
+                on_pos
+            } else {
+                let below_state = cluster.get_block_state(on_pos).unwrap_or(BlockState::AIR);
+                if (offset <= 0.5 && cluster.block_is_fence(below_state))
+                    || cluster.block_is_wall(below_state)
+                    || cluster.block_is_fence_gate(below_state)
+                {
+                    on_pos
+                } else {
+                    on_pos.at_y(floor_i32(self.position.y - offset as f64))
+                }
+            }
+        } else {
+            BlockPos::new(
+                floor_i32(self.position.x),
+                floor_i32(self.position.y - offset as f64),
+                floor_i32(self.position.z),
+            )
+        }
+    }
+
+    /// `Entity#getBlockSpeedFactor()`.
+    pub fn get_block_speed_factor<const N: usize>(&self, cluster: &Cluster<'_, N>) -> f32 {
+        let state = cluster
+            .get_block_state(self.block_position)
+            .unwrap_or(BlockState::AIR);
+        let speed_factor_here = if state == BlockState::AIR {
+            1.0
+        } else {
+            cluster.block_speed_factor(state)
+        };
+        if !cluster.is_water(state) && !cluster.is_bubble_column(state) {
+            if speed_factor_here == 1.0 {
+                cluster.block_speed_factor(
+                    cluster
+                        .get_block_state(self.get_block_pos_below_that_affects_my_movement(cluster))
+                        .unwrap_or(BlockState::AIR),
+                )
+            } else {
+                speed_factor_here
+            }
+        } else {
+            speed_factor_here
+        }
+    }
+
+    /// `Entity#getBlockJumpFactor()`.
+    pub fn get_block_jump_factor<const N: usize>(&self, cluster: &Cluster<'_, N>) -> f32 {
+        let here = cluster.block_jump_factor(
+            cluster
+                .get_block_state(self.block_position)
+                .unwrap_or(BlockState::AIR),
+        );
+        let below = cluster.block_jump_factor(
+            cluster
+                .get_block_state(self.get_block_pos_below_that_affects_my_movement(cluster))
+                .unwrap_or(BlockState::AIR),
+        );
+        if here == 1.0 { below } else { here }
+    }
+
+    pub fn stuck_speed_multiplier(&self) -> Vec3 {
+        self.stuck_speed_multiplier
+    }
+
+    pub fn set_stuck_speed_multiplier(&mut self, multiplier: Vec3) {
+        self.stuck_speed_multiplier = multiplier;
+    }
+
+    /// `Entity#makeStuckInBlock`.
+    pub fn make_stuck_in_block(&mut self, _state: BlockState, speed_multiplier: Vec3) {
+        self.fall_distance = 0.0;
+        self.stuck_speed_multiplier = speed_multiplier;
+    }
+
+    pub fn no_physics(&self) -> bool {
+        self.no_physics
+    }
+
+    pub fn set_no_physics(&mut self, no_physics: bool) {
+        self.no_physics = no_physics;
+    }
+
+    pub fn move_dist(&self) -> f32 {
+        self.move_dist
+    }
+
+    pub fn fly_dist(&self) -> f32 {
+        self.fly_dist
+    }
+
+    pub fn fall_distance(&self) -> f64 {
+        self.fall_distance
+    }
+
+    pub fn next_step(&self) -> f32 {
+        self.next_step
     }
 
     pub fn on_ground(&self) -> bool {
@@ -1128,6 +1474,107 @@ pub trait Entity<const N: usize> {
         }
     }
 
+    /// `Entity#mainSupportingBlockPos`.
+    fn main_supporting_block_pos(&self) -> Option<BlockPos> {
+        self.entity_state()
+            .and_then(|state| state.main_supporting_block_pos)
+    }
+
+    /// `Entity#isSupportedBy(BlockPos)`.
+    fn is_supported_by(&self, pos: BlockPos) -> bool {
+        self.main_supporting_block_pos() == Some(pos)
+    }
+
+    /// `Entity#onGroundNoBlocks`.
+    fn on_ground_no_blocks(&self) -> bool {
+        self.entity_state()
+            .is_some_and(|state| state.on_ground_no_blocks)
+    }
+
+    /// `Entity#getOnPosLegacy`.
+    fn get_on_pos_legacy(&self, cluster: &Cluster<'_, N>) -> BlockPos {
+        self.entity_state().map_or_else(
+            || BlockPos::containing_vec(self.position()),
+            |state| state.get_on_pos_legacy(cluster),
+        )
+    }
+
+    /// `Entity#getBlockPosBelowThatAffectsMyMovement`.
+    fn get_block_pos_below_that_affects_my_movement(&self, cluster: &Cluster<'_, N>) -> BlockPos {
+        self.entity_state().map_or_else(
+            || {
+                BlockPos::new(
+                    floor_i32(self.get_x()),
+                    floor_i32(self.get_y() - 0.500001_f32 as f64),
+                    floor_i32(self.get_z()),
+                )
+            },
+            |state| state.get_block_pos_below_that_affects_my_movement(cluster),
+        )
+    }
+
+    /// `Entity#getOnPos`.
+    fn get_on_pos(&self, cluster: &Cluster<'_, N>) -> BlockPos {
+        self.entity_state()
+            .map_or_else(|| self.block_position(), |state| state.get_on_pos(cluster))
+    }
+
+    /// `Entity#getBlockSpeedFactor`.
+    fn get_block_speed_factor(&self, cluster: &Cluster<'_, N>) -> f32 {
+        self.entity_state()
+            .map_or(1.0, |state| state.get_block_speed_factor(cluster))
+    }
+
+    /// `Entity#getBlockJumpFactor`.
+    fn get_block_jump_factor(&self, cluster: &Cluster<'_, N>) -> f32 {
+        self.entity_state()
+            .map_or(1.0, |state| state.get_block_jump_factor(cluster))
+    }
+
+    /// `Entity#stuckSpeedMultiplier`.
+    fn stuck_speed_multiplier(&self) -> Vec3 {
+        self.entity_state()
+            .map_or(Vec3::ZERO, |state| state.stuck_speed_multiplier)
+    }
+
+    /// `Entity#makeStuckInBlock`.
+    fn make_stuck_in_block(&mut self, block_state: BlockState, speed_multiplier: Vec3) {
+        if let Some(state) = self.entity_state_mut() {
+            state.make_stuck_in_block(block_state, speed_multiplier);
+        }
+    }
+
+    /// `Entity#noPhysics`.
+    fn no_physics(&self) -> bool {
+        self.entity_state().is_some_and(|state| state.no_physics)
+    }
+
+    fn set_no_physics(&mut self, no_physics: bool) {
+        if let Some(state) = self.entity_state_mut() {
+            state.no_physics = no_physics;
+        }
+    }
+
+    /// `Entity#moveDist`.
+    fn move_dist(&self) -> f32 {
+        self.entity_state().map_or(0.0, |state| state.move_dist)
+    }
+
+    /// `Entity#flyDist`.
+    fn fly_dist(&self) -> f32 {
+        self.entity_state().map_or(0.0, |state| state.fly_dist)
+    }
+
+    /// `Entity#fallDistance`.
+    fn fall_distance(&self) -> f64 {
+        self.entity_state().map_or(0.0, |state| state.fall_distance)
+    }
+
+    /// `Entity#nextStep`.
+    fn next_step(&self) -> f32 {
+        self.entity_state().map_or(1.0, |state| state.next_step)
+    }
+
     /// `Entity#getRequiresPrecisePosition`.
     fn get_requires_precise_position(&self) -> bool {
         self.entity_state()
@@ -1201,6 +1648,183 @@ pub trait Entity<const N: usize> {
         }
     }
 
+    /// `Entity#maxUpStep`.
+    fn max_up_step(&self) -> f32 {
+        0.0
+    }
+
+    /// `Entity#maybeBackOffFromEdge` (protected). The base implementation
+    /// returns the input movement unchanged.
+    fn maybe_back_off_from_edge(&self, delta: Vec3, _mover_type: MoverType) -> Vec3 {
+        delta
+    }
+
+    /// `Entity#isHorizontalCollisionMinor` (protected).
+    fn is_horizontal_collision_minor(&self, _movement: Vec3) -> bool {
+        false
+    }
+
+    /// `Entity#getEntityBounciness` (protected).
+    fn get_entity_bounciness(&self) -> f64 {
+        0.0
+    }
+
+    /// `Entity#getDefaultGravity` (protected).
+    fn get_default_gravity(&self) -> f64 {
+        0.0
+    }
+
+    /// `Entity#isNoGravity`.
+    fn is_no_gravity(&self) -> bool {
+        false
+    }
+
+    /// `Entity#getGravity`.
+    fn get_gravity(&self) -> f64 {
+        if self.is_no_gravity() {
+            0.0
+        } else {
+            self.get_default_gravity()
+        }
+    }
+
+    /// `Entity#getEffectiveGravity` (protected).
+    fn get_effective_gravity(&self) -> f64 {
+        self.get_gravity()
+    }
+
+    /// `Entity#getAirDrag` (protected).
+    fn get_air_drag(&self) -> f32 {
+        0.98
+    }
+
+    /// `Entity#getMovementEmission` (protected).
+    fn get_movement_emission(&self) -> MovementEmission {
+        MovementEmission::All
+    }
+
+    /// The `LivingEntity` adjustment in `Entity#getBlockBounciness`: base
+    /// entities multiply block restitution by `0.8F`.
+    fn get_block_bounciness(&self, block_bounciness: f32) -> f64 {
+        (block_bounciness * 0.8) as f64
+    }
+
+    /// `Entity#isSuppressingBounce`.
+    fn is_suppressing_bounce(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isSteppingCarefully`.
+    fn is_stepping_carefully(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isCrouching`.
+    fn is_crouching(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isSwimming`.
+    fn is_swimming(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isOnRails`.
+    fn is_on_rails(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isInWater`.
+    fn is_in_water(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isPassenger`.
+    fn is_passenger(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isDescending` (used by `CollisionContext.of`).
+    fn is_descending(&self) -> bool {
+        false
+    }
+
+    /// `Entity#canBeCollidedWith(@Nullable Entity)`. The base entity is not
+    /// collidable; entities that participate in entity collisions override.
+    fn can_be_collided_with(&self) -> bool {
+        false
+    }
+
+    /// `Entity#isPassengerOfSameVehicle(Entity)` (no passenger system yet).
+    fn is_passenger_of_same_vehicle(&self, _other: &dyn Entity<N>) -> bool {
+        false
+    }
+
+    /// `Entity#canCollideWith(Entity)`.
+    fn can_collide_with(&self, other: &dyn Entity<N>) -> bool {
+        other.can_be_collided_with() && !self.is_passenger_of_same_vehicle(other)
+    }
+
+    /// `Entity#setOnGround(boolean)` with supporting-block lookup.
+    fn set_on_ground_in_cluster(&mut self, on_ground: bool, cluster: &Cluster<'_, N>) {
+        if let Some(state) = self.entity_state_mut() {
+            state.set_on_ground_in_cluster(on_ground, cluster);
+        }
+    }
+
+    /// `Entity#setOnGroundWithMovement(boolean, Vec3)` with supporting-block
+    /// lookup.
+    fn set_on_ground_with_movement_in_cluster(
+        &mut self,
+        on_ground: bool,
+        movement: Vec3,
+        cluster: &Cluster<'_, N>,
+    ) {
+        if let Some(state) = self.entity_state_mut() {
+            state.set_on_ground_with_movement_in_cluster(on_ground, movement, cluster);
+        }
+    }
+
+    /// `Entity#setOnGroundWithMovement(boolean, boolean, Vec3)` with
+    /// supporting-block lookup.
+    fn set_on_ground_with_movement_and_collision_in_cluster(
+        &mut self,
+        on_ground: bool,
+        horizontal_collision: bool,
+        movement: Vec3,
+        cluster: &Cluster<'_, N>,
+    ) {
+        if let Some(state) = self.entity_state_mut() {
+            state.set_on_ground_with_movement_and_collision_in_cluster(
+                on_ground,
+                horizontal_collision,
+                movement,
+                cluster,
+            );
+        }
+    }
+
+    /// `Entity#getAvailableSpaceBelow(double)`.
+    fn get_available_space_below(&self, cluster: &Cluster<'_, N>, max_distance: f64) -> f64 {
+        self.entity_state().map_or(max_distance, |state| {
+            get_available_space_below(state, self, cluster, max_distance)
+        })
+    }
+
+    /// `Entity#move(MoverType, Vec3)`: moves the entity with vanilla collision
+    /// resolution, sweep step-up, collision flags, supporting-block tracking,
+    /// bounce restitution and movement emission.
+    fn move_entity(&mut self, cluster: &mut Cluster<'_, N>, mover_type: MoverType, delta: Vec3) {
+        let mut data = match self.entity_state() {
+            Some(state) => *state,
+            None => return,
+        };
+        move_entity_impl(&*self, &mut data, cluster, mover_type, delta);
+        if let Some(state) = self.entity_state_mut() {
+            *state = data;
+        }
+    }
+
     /// `Entity#isRemoved`. A removed entity never ticks again; the cluster
     /// drops it on its next entity pass.
     fn is_removed(&self) -> bool;
@@ -1232,9 +1856,535 @@ pub struct EntityTickArgs<'a, 'block, const N: usize> {
     pub position: &'a BlockPos,
 }
 
+struct BaseEntityHooks;
+
+impl<const N: usize> Entity<N> for BaseEntityHooks {
+    fn is_removed(&self) -> bool {
+        false
+    }
+
+    fn set_removed(&mut self) {}
+
+    fn clear_removed(&mut self) {}
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// `Mth.equal(double, double)`: `Math.abs(b - a) < 1.0E-5F`.
+fn mth_equal(a: f64, b: f64) -> bool {
+    (b - a).abs() < 1.0e-5_f32 as f64
+}
+
+/// `Direction.axisStepOrder(Vec3)`.
+fn axis_step_order(movement: Vec3) -> [Axis; 3] {
+    if movement.x.abs() < movement.z.abs() {
+        [Axis::Y, Axis::Z, Axis::X]
+    } else {
+        [Axis::Y, Axis::X, Axis::Z]
+    }
+}
+
+fn context_for<E: Entity<N> + ?Sized, const N: usize>(
+    data: &EntityData,
+    entity: &E,
+) -> CollisionContext {
+    CollisionContext::of_entity(data.position.y, entity.is_descending())
+}
+
+fn collect_colliders_ignoring_world_border<const N: usize>(
+    cluster: &Cluster<'_, N>,
+    context: CollisionContext,
+    entity_colliders: &[VoxelShape],
+    bounding_box: AABB,
+) -> Vec<VoxelShape> {
+    let mut colliders = Vec::with_capacity(entity_colliders.len() + 1);
+    colliders.extend_from_slice(entity_colliders);
+    colliders.extend(cluster.get_block_collisions(context, bounding_box));
+    colliders
+}
+
+/// `Entity#collideWithShapes(Vec3, AABB, List<VoxelShape>)`.
+pub fn collide_with_shapes(movement: Vec3, bounding_box: AABB, shapes: &[VoxelShape]) -> Vec3 {
+    if shapes.is_empty() {
+        return movement;
+    }
+    let mut resolved_movement = Vec3::ZERO;
+    for axis in axis_step_order(movement) {
+        let axis_movement = movement.get(axis);
+        if axis_movement != 0.0 {
+            let collision = Shapes::collide(
+                axis,
+                bounding_box.move_vec(resolved_movement),
+                shapes,
+                axis_movement,
+            );
+            resolved_movement = resolved_movement.with(axis, collision);
+        }
+    }
+    resolved_movement
+}
+
+/// `Entity#collideBoundingBox(CollisionContext, Vec3, AABB, Level,
+/// List<VoxelShape>)`.
+pub fn collide_bounding_box<const N: usize>(
+    movement: Vec3,
+    bounding_box: AABB,
+    cluster: &Cluster<'_, N>,
+    context: CollisionContext,
+    entity_colliders: &[VoxelShape],
+) -> Vec3 {
+    let colliders = collect_colliders_ignoring_world_border(
+        cluster,
+        context,
+        entity_colliders,
+        bounding_box.expand_towards(movement),
+    );
+    collide_with_shapes(movement, bounding_box, &colliders)
+}
+
+/// `Entity#collectAllColliders(Entity, Level, AABB)` (without a source entity
+/// reference; entity collisions can be supplied by the caller).
+pub fn collect_all_colliders<const N: usize>(
+    cluster: &Cluster<'_, N>,
+    context: CollisionContext,
+    entity_colliders: &[VoxelShape],
+    bounding_box: AABB,
+) -> Vec<VoxelShape> {
+    collect_colliders_ignoring_world_border(cluster, context, entity_colliders, bounding_box)
+}
+
+/// `Entity#collectCandidateStepUpHeights`.
+pub fn collect_candidate_step_up_heights(
+    bounding_box: AABB,
+    colliders: &[VoxelShape],
+    max_step_height: f32,
+    step_height_to_skip: f32,
+) -> Vec<f32> {
+    let mut candidates: Vec<f32> = Vec::new();
+    for collider in colliders {
+        for &coord in collider.get_coords(Axis::Y) {
+            let relative_coord = (coord - bounding_box.min_y) as f32;
+            if relative_coord < 0.0 || relative_coord == step_height_to_skip {
+                continue;
+            }
+            if relative_coord > max_step_height {
+                break;
+            }
+            if !candidates.contains(&relative_coord) {
+                candidates.push(relative_coord);
+            }
+        }
+    }
+    candidates.sort_unstable_by(|a, b| a.total_cmp(b));
+    candidates
+}
+
+/// `Entity#getAvailableSpaceBelow(double)`.
+pub fn get_available_space_below<const N: usize, E: Entity<N> + ?Sized>(
+    data: &EntityData,
+    entity: &E,
+    cluster: &Cluster<'_, N>,
+    max_distance: f64,
+) -> f64 {
+    let aabb = data.bb;
+    let below = aabb
+        .set_min_y(aabb.min_y - max_distance)
+        .set_max_y(aabb.min_y);
+    let context = context_for(data, entity);
+    let entity_colliders = cluster.get_entity_collisions(entity, below);
+    let colliders = collect_all_colliders(cluster, context, &entity_colliders, below);
+    if colliders.is_empty() {
+        max_distance
+    } else {
+        -Shapes::collide(Axis::Y, aabb, &colliders, -max_distance)
+    }
+}
+
+fn limit_piston_movement<const N: usize>(
+    data: &mut EntityData,
+    cluster: &Cluster<'_, N>,
+    vec: Vec3,
+) -> Vec3 {
+    if vec.length_sqr() <= 1.0e-7 {
+        return vec;
+    }
+    let current_game_time = cluster.game_time();
+    if current_game_time != data.piston_deltas_game_time {
+        data.piston_deltas = [0.0; 3];
+        data.piston_deltas_game_time = current_game_time;
+    }
+    if vec.x != 0.0 {
+        let xa = apply_piston_movement_restriction(data, Axis::X, vec.x);
+        if xa.abs() <= 1.0e-5_f32 as f64 {
+            Vec3::ZERO
+        } else {
+            Vec3::new(xa, 0.0, 0.0)
+        }
+    } else if vec.y != 0.0 {
+        let ya = apply_piston_movement_restriction(data, Axis::Y, vec.y);
+        if ya.abs() <= 1.0e-5_f32 as f64 {
+            Vec3::ZERO
+        } else {
+            Vec3::new(0.0, ya, 0.0)
+        }
+    } else if vec.z != 0.0 {
+        let za = apply_piston_movement_restriction(data, Axis::Z, vec.z);
+        if za.abs() <= 1.0e-5_f32 as f64 {
+            Vec3::ZERO
+        } else {
+            Vec3::new(0.0, 0.0, za)
+        }
+    } else {
+        Vec3::ZERO
+    }
+}
+
+fn apply_piston_movement_restriction(data: &mut EntityData, axis: Axis, amount: f64) -> f64 {
+    let ordinal = match axis {
+        Axis::X => 0,
+        Axis::Y => 1,
+        Axis::Z => 2,
+    };
+    let min = (amount + data.piston_deltas[ordinal]).clamp(-0.51, 0.51);
+    let amount = min - data.piston_deltas[ordinal];
+    data.piston_deltas[ordinal] = min;
+    amount
+}
+
+fn collide_entity_delta<E: Entity<N> + ?Sized, const N: usize>(
+    entity: &E,
+    data: &EntityData,
+    cluster: &Cluster<'_, N>,
+    movement: Vec3,
+) -> Vec3 {
+    let aabb = data.bb;
+    let max_up_step = entity.max_up_step();
+    let context = context_for(data, entity);
+    let expanded = aabb
+        .expand_towards(movement)
+        .expand_towards_xyz(0.0, max_up_step as f64, 0.0);
+    let entity_colliders = cluster.get_entity_collisions(entity, expanded);
+    let movement_step = if movement.length_sqr() == 0.0 {
+        movement
+    } else {
+        collide_bounding_box(movement, aabb, cluster, context, &entity_colliders)
+    };
+    let x_collision = movement.x != movement_step.x;
+    let y_collision = movement.y != movement_step.y;
+    let z_collision = movement.z != movement_step.z;
+    let on_ground_after_collision = y_collision && movement.y < 0.0;
+    if max_up_step > 0.0
+        && (on_ground_after_collision || data.on_ground())
+        && (x_collision || z_collision)
+    {
+        let grounded_aabb = if on_ground_after_collision {
+            aabb.move_xyz(0.0, movement_step.y, 0.0)
+        } else {
+            aabb
+        };
+        let mut step_up_aabb =
+            grounded_aabb.expand_towards_xyz(movement.x, max_up_step as f64, movement.z);
+        if !on_ground_after_collision {
+            step_up_aabb = step_up_aabb.expand_towards_xyz(0.0, -(1.0e-5_f32 as f64), 0.0);
+        }
+        let colliders = collect_colliders_ignoring_world_border(
+            cluster,
+            context,
+            &entity_colliders,
+            step_up_aabb,
+        );
+        let step_height_to_skip = movement_step.y as f32;
+        let candidate_step_up_heights = collect_candidate_step_up_heights(
+            grounded_aabb,
+            &colliders,
+            max_up_step,
+            step_height_to_skip,
+        );
+        for candidate_step_up_height in candidate_step_up_heights {
+            let step_from_ground = collide_with_shapes(
+                Vec3::new(movement.x, candidate_step_up_height as f64, movement.z),
+                grounded_aabb,
+                &colliders,
+            );
+            if step_from_ground.horizontal_distance_sqr() > movement_step.horizontal_distance_sqr()
+            {
+                let distance_to_ground = aabb.min_y - grounded_aabb.min_y;
+                return step_from_ground.subtract_xyz(0.0, distance_to_ground, 0.0);
+            }
+        }
+    }
+    movement_step
+}
+
+fn restitute_movement_after_collisions<E: Entity<N> + ?Sized, const N: usize>(
+    entity: &E,
+    data: &mut EntityData,
+    cluster: &mut Cluster<'_, N>,
+    effect_state: BlockState,
+    x_collision: bool,
+    z_collision: bool,
+    movement: Vec3,
+) {
+    let mut restitution = if entity.is_suppressing_bounce() {
+        0.0
+    } else {
+        entity.get_entity_bounciness()
+    };
+    let current_movement = data.get_delta_movement();
+    let mut movement_after_bounce = current_movement;
+    if x_collision {
+        movement_after_bounce =
+            movement_after_bounce.with(Axis::X, -current_movement.x * restitution);
+    }
+    if z_collision {
+        movement_after_bounce =
+            movement_after_bounce.with(Axis::Z, -current_movement.z * restitution);
+    }
+    let mut bounced = restitution > 0.0 && (x_collision || z_collision);
+    if data.vertical_collision {
+        if data.vertical_collision_below {
+            restitution = if -current_movement.y > entity.get_effective_gravity()
+                && !entity.is_suppressing_bounce()
+                && !cluster.block_suppresses_bounce(effect_state)
+            {
+                restitution.max(
+                    entity.get_block_bounciness(cluster.block_bounce_restitution(effect_state)),
+                )
+            } else {
+                0.0
+            };
+        }
+        let (gravity_compensation, effective_drag) = if restitution > 0.0 {
+            let portion_with_movement = movement.y / current_movement.y;
+            let gravity_compensation = portion_with_movement * entity.get_effective_gravity();
+            let effective_drag = lerp(portion_with_movement, 1.0, entity.get_air_drag() as f64);
+            bounced = true;
+            (gravity_compensation, effective_drag)
+        } else {
+            (0.0, 1.0)
+        };
+        movement_after_bounce = movement_after_bounce.with(
+            Axis::Y,
+            (gravity_compensation - current_movement.y) * effective_drag * restitution,
+        );
+    }
+    if bounced {
+        let bounce_pos = data.get_block_pos_below_that_affects_my_movement(cluster);
+        cluster.bounce_on(effect_state, bounce_pos, data.fall_distance);
+        // `Entity#gameEvent(GameEvent.BOUNCE)` and `syncPosition` have no
+        // systems yet.
+    }
+    data.set_delta_movement(movement_after_bounce);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vibration_and_sound_effects_from_block<E: Entity<N> + ?Sized, const N: usize>(
+    data: &EntityData,
+    cluster: &Cluster<'_, N>,
+    entity: &E,
+    pos: BlockPos,
+    block_state: BlockState,
+    should_sound: bool,
+    should_vibrate: bool,
+    clipped_movement: Vec3,
+) -> bool {
+    if block_state == BlockState::AIR {
+        return false;
+    }
+    let is_climbable = cluster.is_state_climbable(block_state);
+    if (data.on_ground()
+        || is_climbable
+        || entity.is_crouching() && clipped_movement.y == 0.0
+        || entity.is_on_rails())
+        && !entity.is_swimming()
+    {
+        if should_sound {
+            let _ = pos;
+            // Block step sounds are not modelled yet.
+        }
+        if should_vibrate {
+            // `Level#gameEvent(GameEvent.STEP, ...)` is not modelled yet.
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_movement_emission_and_play_sound<E: Entity<N> + ?Sized, const N: usize>(
+    entity: &E,
+    data: &mut EntityData,
+    cluster: &Cluster<'_, N>,
+    emission: MovementEmission,
+    clipped_movement: Vec3,
+    effect_pos: BlockPos,
+    effect_state: BlockState,
+) {
+    let moved_distance = (clipped_movement.length() * 0.6_f32 as f64) as f32;
+    let horizontal_moved_distance =
+        (clipped_movement.horizontal_distance() * 0.6_f32 as f64) as f32;
+    let supporting_pos = data.get_on_pos(cluster);
+    let supporting_state = cluster
+        .get_block_state(supporting_pos)
+        .unwrap_or(BlockState::AIR);
+    let climbing = cluster.is_state_climbable(supporting_state);
+    data.move_dist += if climbing {
+        moved_distance
+    } else {
+        horizontal_moved_distance
+    };
+    data.fly_dist += moved_distance;
+    if data.move_dist > data.next_step && supporting_state != BlockState::AIR {
+        let only_effect_state_emissions = supporting_pos == effect_pos;
+        let mut produced_side_effects = vibration_and_sound_effects_from_block(
+            data,
+            cluster,
+            entity,
+            effect_pos,
+            effect_state,
+            emission.emits_sounds(),
+            only_effect_state_emissions,
+            clipped_movement,
+        );
+        if !only_effect_state_emissions {
+            produced_side_effects |= vibration_and_sound_effects_from_block(
+                data,
+                cluster,
+                entity,
+                supporting_pos,
+                supporting_state,
+                false,
+                emission.emits_events(),
+                clipped_movement,
+            );
+        }
+        if produced_side_effects {
+            data.next_step = ((data.move_dist as i32) + 1) as f32;
+        } else if entity.is_in_water() {
+            data.next_step = ((data.move_dist as i32) + 1) as f32;
+            // Swim sound / game event are not modelled yet.
+        }
+    } else if supporting_state == BlockState::AIR {
+        // `Entity#processFlappingMovement` has no flapping entities yet.
+    }
+}
+
+fn move_entity_impl<E: Entity<N> + ?Sized, const N: usize>(
+    entity: &E,
+    data: &mut EntityData,
+    cluster: &mut Cluster<'_, N>,
+    mover_type: MoverType,
+    mut delta: Vec3,
+) {
+    if data.no_physics {
+        data.set_pos_xyz(
+            data.get_x() + delta.x,
+            data.get_y() + delta.y,
+            data.get_z() + delta.z,
+        );
+        // `recordMovement` is a no-op without an interpolation handler.
+        data.horizontal_collision = false;
+        data.vertical_collision = false;
+        data.vertical_collision_below = false;
+        data.minor_horizontal_collision = false;
+        return;
+    }
+
+    if mover_type == MoverType::Piston {
+        delta = limit_piston_movement(data, cluster, delta);
+        if delta == Vec3::ZERO {
+            return;
+        }
+    }
+
+    if data.stuck_speed_multiplier.length_sqr() > 1.0e-7 {
+        if mover_type != MoverType::Piston {
+            delta = delta.multiply(data.stuck_speed_multiplier);
+        }
+        data.stuck_speed_multiplier = Vec3::ZERO;
+        data.set_delta_movement(Vec3::ZERO);
+    }
+
+    delta = entity.maybe_back_off_from_edge(delta, mover_type);
+    let movement = collide_entity_delta(entity, data, cluster, delta);
+    let movement_length = movement.length_sqr();
+    if movement_length > 1.0e-7 || delta.length_sqr() - movement_length < 1.0e-7 {
+        let pos = data.position();
+        let new_position = pos.add(movement);
+        data.set_pos_xyz(new_position.x, new_position.y, new_position.z);
+        // `recordMovement` is a no-op without an interpolation handler.
+    }
+
+    let x_collision = !mth_equal(delta.x, movement.x);
+    let z_collision = !mth_equal(delta.z, movement.z);
+    data.horizontal_collision = x_collision || z_collision;
+    let moved_vertically = delta.y.abs() > 0.0;
+    if moved_vertically || entity.is_local_instance_authoritative() {
+        data.vertical_collision = delta.y != movement.y;
+        data.vertical_collision_below = data.vertical_collision && delta.y < 0.0;
+        let context = context_for(data, entity);
+        data.set_on_ground_with_movement_and_collision_in_cluster_with_context(
+            data.vertical_collision_below,
+            data.horizontal_collision,
+            movement,
+            cluster,
+            context,
+        );
+    }
+
+    if data.horizontal_collision {
+        data.minor_horizontal_collision = entity.is_horizontal_collision_minor(movement);
+    } else {
+        data.minor_horizontal_collision = false;
+    }
+
+    let effect_pos = data.get_on_pos_legacy(cluster);
+    let effect_state = cluster
+        .get_block_state(effect_pos)
+        .unwrap_or(BlockState::AIR);
+    if entity.can_simulate_movement()
+        && (moved_vertically && data.vertical_collision || data.horizontal_collision)
+    {
+        restitute_movement_after_collisions(
+            entity,
+            data,
+            cluster,
+            effect_state,
+            x_collision,
+            z_collision,
+            movement,
+        );
+    }
+
+    // The cluster models the server level, where `!isClientSide()` is always
+    // true for this branch.
+    let emission = entity.get_movement_emission();
+    if emission.emits_anything() && !entity.is_passenger() {
+        apply_movement_emission_and_play_sound(
+            entity,
+            data,
+            cluster,
+            emission,
+            movement,
+            effect_pos,
+            effect_state,
+        );
+    }
+
+    let block_speed_factor = data.get_block_speed_factor(cluster) as f64;
+    data.set_delta_movement(data.get_delta_movement().multiply_xyz(
+        block_speed_factor,
+        1.0,
+        block_speed_factor,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::boxed::Box;
     use uuid::{Variant, Version};
 
     fn data() -> EntityData {
@@ -1354,6 +2504,287 @@ mod tests {
         assert_eq!(data.chunk_position(), ChunkPos::new(1, 1));
         // setPosRaw leaves the bounding box alone.
         assert_eq!(data.bounding_box().min_x, -0.1 - half);
+    }
+
+    struct SolidBlock;
+    static SOLID_BLOCK: SolidBlock = SolidBlock;
+
+    impl<const N: usize> crate::block::Block<N> for SolidBlock {}
+
+    struct HalfSlabBlock;
+    static HALF_SLAB_BLOCK: HalfSlabBlock = HalfSlabBlock;
+
+    impl<const N: usize> crate::block::Block<N> for HalfSlabBlock {
+        fn shape(
+            &self,
+            _args: crate::block::ShapeArgs<'_, '_, N>,
+        ) -> oxglt_util::shape::VoxelShape {
+            oxglt_util::shape::Shapes::box_shape(0.0, 0.0, 0.0, 1.0, 0.5, 1.0)
+        }
+    }
+
+    struct BouncyBlock;
+    static BOUNCY_BLOCK: BouncyBlock = BouncyBlock;
+
+    impl<const N: usize> crate::block::Block<N> for BouncyBlock {
+        fn bounce_restitution(&self, _state: oxglt_util::blockstate::BlockState) -> f32 {
+            1.0
+        }
+    }
+
+    struct MoveEntity {
+        base: EntityData,
+        removed: bool,
+        max_up_step: f32,
+        collidable: bool,
+    }
+
+    impl MoveEntity {
+        fn new(position: Vec3, max_up_step: f32) -> Self {
+            Self {
+                base: EntityData::with_position(EntityDimensions::scalable(0.6, 1.8), position),
+                removed: false,
+                max_up_step,
+                collidable: false,
+            }
+        }
+    }
+
+    impl<const N: usize> Entity<N> for MoveEntity {
+        fn entity_state(&self) -> Option<&EntityData> {
+            Some(&self.base)
+        }
+
+        fn entity_state_mut(&mut self) -> Option<&mut EntityData> {
+            Some(&mut self.base)
+        }
+
+        fn max_up_step(&self) -> f32 {
+            self.max_up_step
+        }
+
+        fn can_be_collided_with(&self) -> bool {
+            self.collidable
+        }
+
+        fn is_removed(&self) -> bool {
+            self.removed
+        }
+
+        fn set_removed(&mut self) {
+            self.removed = true;
+        }
+
+        fn clear_removed(&mut self) {
+            self.removed = false;
+        }
+
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    fn movement_cluster() -> (
+        Cluster<'static, 4>,
+        oxglt_util::blockstate::BlockState,
+        oxglt_util::blockstate::BlockState,
+    ) {
+        use crate::palette::Palette;
+        use oxglt_util::blockstate::BlockState;
+
+        let solid = BlockState::new(1);
+        let half = BlockState::new(2);
+        let mut palette = Palette::new();
+        palette.register(solid, &SOLID_BLOCK);
+        palette.register(half, &HALF_SLAB_BLOCK);
+        let mut cluster = Cluster::<4>::new(palette);
+        cluster.get_or_create_chunk(ChunkPos::new(0, 0));
+        (cluster, solid, half)
+    }
+
+    #[test]
+    fn entity_move_lands_on_block_and_tracks_supporting_block() {
+        let (mut cluster, solid, _half) = movement_cluster();
+        let floor = BlockPos::new(0, 0, 0);
+        cluster.set_block(floor, solid, 3);
+
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 3.0, 0.5), 0.0);
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(0.0, -2.5, 0.0));
+
+        assert_eq!(entity.base.position(), Vec3::new(0.5, 1.0, 0.5));
+        assert_eq!(entity.base.bounding_box().min_y, 1.0);
+        assert!(entity.base.on_ground());
+        assert!(entity.base.vertical_collision());
+        assert!(entity.base.vertical_collision_below());
+        assert!(!entity.base.horizontal_collision());
+        assert!(!entity.base.minor_horizontal_collision());
+        assert_eq!(entity.base.main_supporting_block_pos(), Some(floor));
+        assert!(entity.base.is_supported_by(floor));
+        assert!(!entity.base.on_ground_no_blocks());
+
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(0.0, -1.0, 0.0));
+        assert_eq!(entity.base.position(), Vec3::new(0.5, 1.0, 0.5));
+        assert!(entity.base.on_ground());
+        assert!(entity.base.vertical_collision());
+        assert!(entity.base.vertical_collision_below());
+        assert_eq!(entity.base.get_on_pos_legacy(&cluster), floor);
+        assert_eq!(entity.base.get_on_pos(&cluster), floor);
+    }
+
+    #[test]
+    fn entity_move_supports_half_block_step_up() {
+        let (mut cluster, solid, half) = movement_cluster();
+        cluster.set_block(BlockPos::new(0, 0, 0), solid, 3);
+        cluster.set_block(BlockPos::new(1, 1, 0), half, 3);
+
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 1.0, 0.5), 0.6);
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(0.6, -0.1, 0.0));
+
+        assert_eq!(entity.base.position(), Vec3::new(1.1, 1.5, 0.5));
+        assert_eq!(entity.base.bounding_box().min_y, 1.5);
+        assert!(!entity.base.horizontal_collision());
+        assert!(entity.base.vertical_collision());
+        assert!(entity.base.vertical_collision_below());
+        assert!(entity.base.on_ground());
+
+        // Without step-up height, the half slab blocks horizontal movement.
+        let (mut cluster, solid, half) = movement_cluster();
+        cluster.set_block(BlockPos::new(0, 0, 0), solid, 3);
+        cluster.set_block(BlockPos::new(1, 1, 0), half, 3);
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 1.0, 0.5), 0.0);
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(0.6, -0.1, 0.0));
+        assert!((entity.base.position().x - 0.7).abs() < 1.0e-6);
+        assert_eq!(entity.base.position().y, 1.0);
+        assert!(entity.base.horizontal_collision());
+    }
+
+    #[test]
+    fn entity_move_no_physics_ignores_collisions_and_clears_flags() {
+        let (mut cluster, solid, _half) = movement_cluster();
+        cluster.set_block(BlockPos::new(1, 1, 0), solid, 3);
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 1.0, 0.5), 0.0);
+        entity.base.set_no_physics(true);
+        entity.base.set_horizontal_collision(true);
+        entity.base.set_vertical_collision(true);
+        entity.base.set_vertical_collision_below(true);
+        entity.base.set_minor_horizontal_collision(true);
+
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(entity.base.position(), Vec3::new(1.5, 1.0, 0.5));
+        assert!(!entity.base.horizontal_collision());
+        assert!(!entity.base.vertical_collision());
+        assert!(!entity.base.vertical_collision_below());
+        assert!(!entity.base.minor_horizontal_collision());
+    }
+
+    #[test]
+    fn entity_piston_movement_is_limited_to_051_per_tick() {
+        let (mut cluster, _solid, _half) = movement_cluster();
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 5.0, 0.5), 0.0);
+        entity.move_entity(&mut cluster, MoverType::PISTON, Vec3::new(1.0, 0.0, 0.0));
+        assert!((entity.base.position().x - 1.01).abs() < 1.0e-9);
+        entity.move_entity(&mut cluster, MoverType::PISTON, Vec3::new(1.0, 0.0, 0.0));
+        assert!((entity.base.position().x - 1.01).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn entity_stuck_speed_multiplier_and_limit_piston_offset() {
+        let (mut cluster, _solid, _half) = movement_cluster();
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 5.0, 0.5), 0.0);
+        entity
+            .base
+            .set_stuck_speed_multiplier(Vec3::new(0.5, 1.0, 1.0));
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(1.0, 0.0, 0.0));
+        assert!((entity.base.position().x - 1.0).abs() < 1.0e-9);
+        assert_eq!(entity.base.stuck_speed_multiplier(), Vec3::ZERO);
+    }
+
+    #[test]
+    fn entity_collides_with_collidable_entities() {
+        let (mut cluster, _solid, _half) = movement_cluster();
+        let mut target = MoveEntity::new(Vec3::new(1.5, 1.0, 0.5), 0.0);
+        target.collidable = true;
+        target.base.set_uuid(Uuid::from_u128(7));
+        assert!(cluster.add_entity(Box::new(target)));
+
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 1.0, 0.5), 0.0);
+        entity.base.set_uuid(Uuid::from_u128(8));
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(1.0, 0.0, 0.0));
+        assert!((entity.base.position().x - 0.9).abs() < 1.0e-6);
+        assert!(entity.base.horizontal_collision());
+    }
+
+    #[test]
+    fn entity_bounces_on_bouncy_block() {
+        use crate::palette::Palette;
+        use oxglt_util::blockstate::BlockState;
+
+        let bouncy = BlockState::new(3);
+        let mut palette = Palette::new();
+        palette.register(bouncy, &BOUNCY_BLOCK);
+        let mut cluster = Cluster::<4>::new(palette);
+        cluster.get_or_create_chunk(ChunkPos::new(0, 0));
+        cluster.set_block(BlockPos::new(0, 0, 0), bouncy, 3);
+
+        let mut entity = MoveEntity::new(Vec3::new(0.5, 2.0, 0.5), 0.0);
+        entity.base.set_delta_movement_xyz(0.0, -1.5, 0.0);
+        entity.move_entity(&mut cluster, MoverType::SELF, Vec3::new(0.0, -1.5, 0.0));
+        assert_eq!(entity.base.position().y, 1.0);
+        let expected = 1.5 * (1.0 + (2.0 / 3.0) * (0.98_f32 as f64 - 1.0)) * (0.8_f32 as f64);
+        assert!((entity.base.delta_movement().y - expected).abs() < 1.0e-5);
+        assert!(entity.base.on_ground());
+    }
+
+    #[test]
+    fn supporting_block_movement_fallback_keeps_previous_edge_support() {
+        let (mut cluster, solid, _half) = movement_cluster();
+        let floor = BlockPos::new(0, 0, 0);
+        cluster.set_block(floor, solid, 3);
+
+        let mut entity = MoveEntity::new(Vec3::new(1.6, 1.0, 0.5), 0.0);
+        entity.base.set_on_ground_with_movement_in_cluster(
+            true,
+            Vec3::new(0.4, 0.0, 0.0),
+            &cluster,
+        );
+        assert_eq!(entity.base.main_supporting_block_pos(), Some(floor));
+        assert!(!entity.base.on_ground_no_blocks());
+
+        let mut falling = MoveEntity::new(Vec3::new(1.6, 1.0, 0.5), 0.0);
+        falling.base.set_on_ground_in_cluster(true, &cluster);
+        assert_eq!(falling.base.main_supporting_block_pos(), None);
+        assert!(falling.base.on_ground_no_blocks());
+    }
+
+    #[test]
+    fn supporting_block_tie_uses_vanilla_yzx_order() {
+        let (mut cluster, solid, _half) = movement_cluster();
+        let left = BlockPos::new(0, 0, 0);
+        let right = BlockPos::new(1, 0, 0);
+        cluster.set_block(left, solid, 3);
+        cluster.set_block(right, solid, 3);
+
+        let mut entity = MoveEntity::new(Vec3::new(1.0, 1.0, 0.5), 0.0);
+        entity.base.set_on_ground_in_cluster(true, &cluster);
+        assert_eq!(entity.base.main_supporting_block_pos(), Some(right));
+        assert!(entity.base.is_supported_by(right));
+        assert!(!entity.base.is_supported_by(left));
+    }
+
+    #[test]
+    fn cluster_world_bounds_match_vanilla_level_limits() {
+        let (cluster, _solid, _half) = movement_cluster();
+        assert_eq!(cluster.height(), 64);
+        assert_eq!(cluster.min_y(), 0);
+        assert_eq!(cluster.max_y(), 63);
+        assert!(cluster.is_inside_build_height(0));
+        assert!(cluster.is_inside_build_height(63));
+        assert!(!cluster.is_inside_build_height(-1));
+        assert!(!cluster.is_inside_build_height(64));
+        assert!(cluster.is_outside_build_height(64));
+        assert!(cluster.is_in_world_bounds(BlockPos::new(-30_000_000, 0, 29_999_999)));
+        assert!(!cluster.is_in_world_bounds(BlockPos::new(30_000_000, 0, 0)));
+        assert!(!cluster.is_in_world_bounds(BlockPos::new(0, 64, 0)));
     }
 
     #[test]

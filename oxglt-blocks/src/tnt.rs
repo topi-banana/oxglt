@@ -15,7 +15,7 @@ use oxglt_core::{
         UPDATE_CLIENTS, UPDATE_NEIGHBORS,
     },
     cluster::Cluster,
-    entity::{Entity, EntityData, EntityDimensions, EntityTickArgs, MoveSimulationType},
+    entity::{Entity, EntityData, EntityDimensions, EntityTickArgs, MoveSimulationType, MoverType},
 };
 use oxglt_util::{blockstate::BlockState, math::Vec3, pos::BlockPos};
 
@@ -755,6 +755,16 @@ impl PrimedTnt {
 
     pub fn can_simulate_movement(&self) -> bool {
         true
+    }
+
+    /// `Entity#move(MoverType, Vec3)` via the base entity state.
+    pub fn move_entity<const N: usize>(
+        &mut self,
+        cluster: &mut Cluster<'_, N>,
+        mover_type: MoverType,
+        delta: Vec3,
+    ) {
+        <Self as Entity<N>>::move_entity(self, cluster, mover_type, delta);
     }
 
     pub fn set_position(&mut self, position: Vec3) {

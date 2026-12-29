@@ -10,12 +10,17 @@
 use oxglt_core::{
     block::{
         Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
-        PushReaction, SignalArgs, UpdateShapeArgs,
+        PushReaction, ShapeArgs, SignalArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
     scheduler::TickPriority,
 };
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{Shapes, VoxelShape},
+};
 
 use super::{
     COMPARATOR_BASE, COMPARATOR_COUNT,
@@ -187,6 +192,11 @@ impl ComparatorBlock {
 }
 
 impl<const N: usize> Block<N> for ComparatorBlock {
+    /// `DiodeBlock#getShape`: `Block.column(16.0, 0.0, 2.0)`.
+    fn shape(&self, _args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        Shapes::column_px(16.0, 0.0, 2.0)
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;

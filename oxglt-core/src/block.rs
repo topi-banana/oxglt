@@ -1,4 +1,9 @@
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{CollisionContext, Shapes, VoxelShape},
+};
 
 use crate::cluster::Cluster;
 
@@ -282,6 +287,86 @@ pub trait Block<const N: usize> {
         self.get_signal(args)
     }
 
+    /// `BlockBehaviour.Properties#hasCollision`: whether this block contributes
+    /// a collision shape at all. Mirrors vanilla `noCollision()`.
+    fn has_collision(&self, _state: BlockState) -> bool {
+        true
+    }
+
+    /// `BlockBehaviour#getShape`: the visual/outline shape. The default is a
+    /// full block, like `BlockBehaviour#getShape`.
+    fn shape(&self, _args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        Shapes::block()
+    }
+
+    /// `BlockBehaviour#getCollisionShape`: defaults to `shape` unless
+    /// `hasCollision` is false, exactly like `BlockBehaviour`.
+    fn collision_shape(&self, args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        if self.has_collision(*args.state) {
+            self.shape(args)
+        } else {
+            Shapes::empty()
+        }
+    }
+
+    /// `BlockBehaviour.Properties#speedFactor` (used by entity movement).
+    fn speed_factor(&self, _state: BlockState) -> f32 {
+        1.0
+    }
+
+    /// `BlockBehaviour.Properties#jumpFactor`.
+    fn jump_factor(&self, _state: BlockState) -> f32 {
+        1.0
+    }
+
+    /// `BlockBehaviour.Properties#bounceRestitution`.
+    fn bounce_restitution(&self, _state: BlockState) -> f32 {
+        0.0
+    }
+
+    /// `BlockTags.SUPPRESSES_BOUNCE` / bounce suppression for this state.
+    fn suppresses_bounce(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockTags.CLIMBABLE`.
+    fn is_climbable(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockState#is(Blocks.WATER)`.
+    fn is_water(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockState#is(Blocks.BUBBLE_COLUMN)`.
+    fn is_bubble_column(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockState#is(Blocks.POWDER_SNOW)`.
+    fn is_powder_snow(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockTags.FENCES`.
+    fn is_fence(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockTags.WALLS`.
+    fn is_wall(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `FenceGateBlock` type check used by `Entity#getOnPos(float)`.
+    fn is_fence_gate(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BlockBehaviour#bounceOn` (called by `Entity#restituteMovementAfterCollisions`).
+    fn bounce_on(&self, _args: BounceOnArgs<'_, '_, N>) {}
+
     /// `BlockBehaviour#isRedstoneConductor`. A full solid cube conducts
     /// redstone (weak power). There is no shape registry yet, so this defaults
     /// to `false` and solid blocks override it.
@@ -431,6 +516,25 @@ pub struct SignalArgs<'a, const N: usize> {
     /// matching vanilla's `getSignal`/`getDirectSignal` `Direction` argument
     /// (the same value `getBestNeighborSignal` passes for each neighbor).
     pub direction: Direction,
+}
+
+/// Arguments for [`Block::shape`] and [`Block::collision_shape`], mirroring
+/// `BlockBehaviour#getShape` / `getCollisionShape(BlockState, BlockGetter,
+/// BlockPos, CollisionContext)`.
+pub struct ShapeArgs<'a, 'block, const N: usize> {
+    pub cluster: &'a Cluster<'block, N>,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
+    pub context: CollisionContext,
+}
+
+/// Arguments for [`Block::bounce_on`], mirroring
+/// `BlockBehaviour#bounceOn(Level, BlockState, BlockPos, Entity, double)`.
+pub struct BounceOnArgs<'a, 'block, const N: usize> {
+    pub cluster: &'a mut Cluster<'block, N>,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
+    pub fall_distance: f64,
 }
 
 /// Arguments for [`Block::trigger_event`], mirroring

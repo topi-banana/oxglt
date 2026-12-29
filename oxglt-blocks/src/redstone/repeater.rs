@@ -3,11 +3,16 @@
 use oxglt_core::{
     block::{
         Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
-        PushReaction, SignalArgs, UpdateShapeArgs,
+        PushReaction, ShapeArgs, SignalArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{Shapes, VoxelShape},
+};
 
 use super::{
     REPEATER_BASE, REPEATER_COUNT,
@@ -95,6 +100,11 @@ impl RepeaterBlock {
 }
 
 impl<const N: usize> Block<N> for RepeaterBlock {
+    /// `DiodeBlock#getShape`: `Block.column(16.0, 0.0, 2.0)`.
+    fn shape(&self, _args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        Shapes::column_px(16.0, 0.0, 2.0)
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;
