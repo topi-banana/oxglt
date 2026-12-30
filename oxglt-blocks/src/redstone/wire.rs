@@ -3,11 +3,16 @@
 use oxglt_core::{
     block::{
         Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, PushReaction,
-        SignalArgs, UpdateIndirectNeighbourShapesArgs, UpdateShapeArgs,
+        ShapeArgs, SignalArgs, UpdateIndirectNeighbourShapesArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{Shapes, VoxelShape},
+};
 
 use super::{RedstoneSide, WIRE_BASE, WIRE_COUNT, observer, repeater};
 
@@ -396,7 +401,41 @@ impl RedstoneWireBlock {
     }
 }
 
+/// `RedStoneWireBlock#makeShapes`: dot, floor arms and up arms.
+pub fn wire_shape(state: BlockState) -> VoxelShape {
+    let wire = WireState::decode(state);
+    let dot = Shapes::column_px(10.0, 0.0, 1.0);
+    let floor_north = Shapes::box_z_px_xy_y(10.0, 0.0, 1.0, 0.0, 8.0);
+    let up_north = Shapes::box_z_px_xy(10.0, 16.0, 0.0, 1.0);
+    let mut shape = dot;
+    for direction in Direction::HORIZONTAL {
+        match wire.side(direction) {
+            RedstoneSide::None => {}
+            RedstoneSide::Side => {
+                let floor = Shapes::rotate_horizontal(&floor_north, direction);
+                shape = Shapes::or(&shape, &floor);
+            }
+            RedstoneSide::Up => {
+                let floor = Shapes::rotate_horizontal(&floor_north, direction);
+                let up = Shapes::rotate_horizontal(&up_north, direction);
+                shape = Shapes::or(&shape, &floor);
+                shape = Shapes::or(&shape, &up);
+            }
+        }
+    }
+    shape
+}
+
 impl<const N: usize> Block<N> for RedstoneWireBlock {
+    /// `Blocks.REDSTONE_WIRE` uses `.noCollision()`.
+    fn has_collision(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    fn shape(&self, args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        wire_shape(*args.state)
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;

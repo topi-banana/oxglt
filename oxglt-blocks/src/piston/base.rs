@@ -5,12 +5,17 @@
 use alloc::{boxed::Box, vec::Vec};
 use oxglt_core::{
     block::{
-        Block, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, PushReaction, TriggerEventArgs,
-        UPDATE_CLIENTS,
+        Block, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, PushReaction, ShapeArgs,
+        TriggerEventArgs, UPDATE_CLIENTS,
     },
     cluster::Cluster,
 };
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{Shapes, VoxelShape},
+};
 
 use super::{
     PistonType, head_state, is_moving_piston, is_piston_base, is_piston_head, is_pushable,
@@ -219,6 +224,19 @@ impl PistonBaseBlock {
 }
 
 impl<const N: usize> Block<N> for PistonBaseBlock {
+    /// `PistonBaseBlock#getShape`: extended bases use
+    /// `Shapes.rotateAll(Block.boxZ(16.0, 4.0, 16.0))`; retracted bases are a
+    /// full cube.
+    fn shape(&self, args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        let state = *args.state;
+        if piston_extended(state) {
+            let base = Shapes::box_z_px(16.0, 4.0, 16.0);
+            Shapes::rotate_all(&base, piston_facing(state))
+        } else {
+            Shapes::block()
+        }
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;

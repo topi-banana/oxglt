@@ -3,11 +3,16 @@
 use oxglt_core::{
     block::{
         Block, CanSurviveArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs, OnScheduledTickArgs,
-        PushReaction, SignalArgs, UpdateShapeArgs,
+        PushReaction, ShapeArgs, SignalArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
 };
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{Shapes, VoxelShape},
+};
 
 use super::{TORCH_BASE, TORCH_COUNT};
 
@@ -88,6 +93,16 @@ impl RedstoneTorchBlock {
 }
 
 impl<const N: usize> Block<N> for RedstoneTorchBlock {
+    /// `Blocks.REDSTONE_TORCH` is `.noCollision()`.
+    fn has_collision(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// `BaseTorchBlock#getShape`: `Block.column(4.0, 0.0, 10.0)`.
+    fn shape(&self, _args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        Shapes::column_px(4.0, 0.0, 10.0)
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;

@@ -26,12 +26,17 @@
 use oxglt_core::{
     block::{
         Block, ConductorArgs, FaceSturdyArgs, NoteBlockInstrument, OnPlaceArgs, PushReaction,
-        UpdateShapeArgs,
+        ShapeArgs, UpdateShapeArgs,
     },
     cluster::Cluster,
     palette::Palette,
 };
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{Shapes, VoxelShape},
+};
 
 use crate::tnt::{TNT_BASE, TNT_COUNT};
 
@@ -274,7 +279,33 @@ pub fn register<const N: usize>(palette: &mut Palette<'_, N>) {
     }
 }
 
+/// `CrossCollisionBlock#makeShapes` for `IronBarsBlock(2, 16, 2, 16, 16)`.
+pub fn glass_pane_shape(state: BlockState) -> VoxelShape {
+    let mut shape = Shapes::column_px(2.0, 0.0, 16.0);
+    if glass_pane_north(state) {
+        shape = Shapes::or(&shape, &Shapes::box_px(7.0, 0.0, 0.0, 9.0, 16.0, 8.0));
+    }
+    if glass_pane_east(state) {
+        shape = Shapes::or(&shape, &Shapes::box_px(8.0, 0.0, 7.0, 16.0, 16.0, 9.0));
+    }
+    if glass_pane_south(state) {
+        shape = Shapes::or(&shape, &Shapes::box_px(7.0, 0.0, 8.0, 9.0, 16.0, 16.0));
+    }
+    if glass_pane_west(state) {
+        shape = Shapes::or(&shape, &Shapes::box_px(0.0, 0.0, 7.0, 8.0, 16.0, 9.0));
+    }
+    shape
+}
+
 impl<const N: usize> Block<N> for GlassPaneBlock {
+    fn shape(&self, args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        glass_pane_shape(*args.state)
+    }
+
+    fn collision_shape(&self, args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        glass_pane_shape(*args.state)
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_, '_, N>) {
         let cluster = args.cluster;
         let pos = *args.position;

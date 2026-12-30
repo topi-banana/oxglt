@@ -59,4 +59,25 @@ impl BlockPos {
     pub const fn below(&self) -> Self {
         Self::new(self.x, self.y - 1, self.z)
     }
+
+    /// `BlockPos#atY(int)`.
+    pub const fn at_y(&self, y: i32) -> Self {
+        Self::new(self.x, y, self.z)
+    }
+
+    /// `Vec3i#distToCenterSqr(double, double, double)`.
+    pub fn dist_to_center_sqr(&self, x: f64, y: f64, z: f64) -> f64 {
+        let dx = self.x as f64 + 0.5 - x;
+        let dy = self.y as f64 + 0.5 - y;
+        let dz = self.z as f64 + 0.5 - z;
+        dx * dx + dy * dy + dz * dz
+    }
+
+    /// `Vec3i#compareTo(Vec3i)`: compares Y, then Z, then X.
+    pub fn compare_yzx(&self, other: &Self) -> core::cmp::Ordering {
+        self.y
+            .cmp(&other.y)
+            .then_with(|| self.z.cmp(&other.z))
+            .then_with(|| self.x.cmp(&other.x))
+    }
 }

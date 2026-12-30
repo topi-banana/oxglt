@@ -3,19 +3,42 @@
 //! that carries the moved state and finishes the move two ticks later.
 
 use oxglt_core::{
-    block::{Block, PushReaction},
+    block::{Block, PushReaction, ShapeArgs},
     block_entity::{BlockEntity, BlockEntityTickArgs, PreRemoveSideEffectsArgs},
     cluster::Cluster,
 };
-use oxglt_util::{blockstate::BlockState, direction::Direction, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    direction::Direction,
+    pos::BlockPos,
+    shape::{CollisionContext, Shapes, VoxelShape},
+};
 
-use super::{is_moving_piston, update_or_destroy};
+use super::{
+    PistonType, head_state, is_moving_piston, is_piston_base, piston_with_extended,
+    update_or_destroy,
+};
 
 pub struct MovingPistonBlock;
 
 pub static MOVING_PISTON_BLOCK: MovingPistonBlock = MovingPistonBlock;
 
 impl<const N: usize> Block<N> for MovingPistonBlock {
+    /// `MovingPistonBlock#getShape` returns an empty shape.
+    fn shape(&self, _args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        Shapes::empty()
+    }
+
+    /// `MovingPistonBlock#getCollisionShape` delegates to the
+    /// `PistonMovingBlockEntity` at the position.
+    fn collision_shape(&self, args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        let pos = *args.position;
+        let Some(entity) = args.cluster.find_entity_at::<PistonMovingBlockEntity>(pos) else {
+            return Shapes::empty();
+        };
+        entity.get_collision_shape(args.cluster, pos, args.context)
+    }
+
     fn has_block_entity(&self, _state: BlockState) -> bool {
         true
     }
@@ -74,6 +97,53 @@ impl PistonMovingBlockEntity {
         } else {
             self.direction.opposite()
         }
+    }
+
+    /// `PistonMovingBlockEntity#getExtendedProgress`.
+    fn extended_progress(&self, progress: f32) -> f32 {
+        if self.extending {
+            progress - 1.0
+        } else {
+            1.0 - progress
+        }
+    }
+
+    /// `PistonMovingBlockEntity#getCollisionShape`. The moved block contributes
+    /// its own collision shape shifted by the piston progress; a retracting
+    /// source piston also contributes the extended base's head shape.
+    pub fn get_collision_shape<const N: usize>(
+        &self,
+        cluster: &Cluster<'_, N>,
+        pos: BlockPos,
+        context: CollisionContext,
+    ) -> VoxelShape {
+        let piston_head_shape =
+            if !self.extending && self.source && is_piston_base(self.moved_state) {
+                cluster.get_block_collision_shape(
+                    piston_with_extended(self.moved_state, true),
+                    pos,
+                    context,
+                )
+            } else {
+                Shapes::empty()
+            };
+
+        let block_state = if self.source {
+            let short = self.extending != (1.0_f32 - self.progress < 0.25_f32);
+            head_state(self.direction, PistonType::Default, short)
+        } else {
+            self.moved_state
+        };
+
+        let extended_progress = self.extended_progress(self.progress);
+        let (dx, dy, dz) = self.direction.normal();
+        let dx = (dx as f32 * extended_progress) as f64;
+        let dy = (dy as f32 * extended_progress) as f64;
+        let dz = (dz as f32 * extended_progress) as f64;
+        let moved_shape = cluster
+            .get_block_collision_shape(block_state, pos, context)
+            .move_voxel(dx, dy, dz);
+        Shapes::or(&piston_head_shape, &moved_shape)
     }
 
     /// The shared tail of `finalTick`: place the moved state (air for a source

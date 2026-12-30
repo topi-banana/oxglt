@@ -3,13 +3,18 @@
 //! that base when removed, and forwards neighbor updates to the base.
 
 use oxglt_core::block::{
-    Block, CanSurviveArgs, NeighborChangedArgs, OnRemoveArgs, PushReaction, UpdateShapeArgs,
+    Block, CanSurviveArgs, NeighborChangedArgs, OnRemoveArgs, PushReaction, ShapeArgs,
+    UpdateShapeArgs,
 };
-use oxglt_util::{blockstate::BlockState, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    pos::BlockPos,
+    shape::{Shapes, VoxelShape},
+};
 
 use super::{
-    PistonType, head_facing, head_type, is_moving_piston, is_piston_base, is_sticky_piston,
-    moving_facing, piston_extended, piston_facing,
+    PistonType, head_facing, head_short, head_type, is_moving_piston, is_piston_base,
+    is_sticky_piston, moving_facing, piston_extended, piston_facing,
 };
 
 pub struct PistonHeadBlock;
@@ -43,6 +48,20 @@ impl PistonHeadBlock {
 }
 
 impl<const N: usize> Block<N> for PistonHeadBlock {
+    /// `PistonHeadBlock#getShape`: platform plus the short or extended rod,
+    /// rotated to `FACING`.
+    fn shape(&self, args: ShapeArgs<'_, '_, N>) -> VoxelShape {
+        let state = *args.state;
+        let platform = Shapes::box_z_px(16.0, 0.0, 4.0);
+        let rod = if head_short(state) {
+            Shapes::box_z_px(4.0, 4.0, 16.0)
+        } else {
+            Shapes::box_z_px(4.0, 4.0, 20.0)
+        };
+        let north = Shapes::or(&platform, &rod);
+        Shapes::rotate_all(&north, head_facing(state))
+    }
+
     fn can_survive(&self, args: CanSurviveArgs<'_, N>) -> bool {
         self.can_survive_at(args.cluster, *args.position, *args.state)
     }

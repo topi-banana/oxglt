@@ -1,17 +1,20 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use oxglt_util::{
+    AABB,
     blockstate::BlockState,
     direction::Direction,
+    math::floor_i32,
     pos::{BlockPos, ChunkPos},
+    shape::{BooleanOp, CollisionContext, Shapes, VoxelShape},
 };
 use uuid::Uuid;
 
 use crate::{
     block::{
-        ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs, OnRemoveArgs,
-        OnScheduledTickArgs, SignalArgs, TriggerEventArgs, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE,
-        UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS,
+        BounceOnArgs, ConductorArgs, FaceSturdyArgs, NeighborChangedArgs, OnPlaceArgs,
+        OnRemoveArgs, OnScheduledTickArgs, ShapeArgs, SignalArgs, TriggerEventArgs, UPDATE_CLIENTS,
+        UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS,
         UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE,
         UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE, UPDATE_SUPPRESS_DROPS, UpdateIndirectNeighbourShapesArgs,
         UpdateShapeArgs,
@@ -412,6 +415,350 @@ impl<'block, const N: usize> Cluster<'block, N> {
             .get(&pos.chunk_pos())?
             .chunk
             .get_block_state(pos)
+    }
+
+    /// `LevelHeightAccessor#getHeight`: chunks in this cluster span N sections
+    /// starting at Y=0.
+    pub fn height(&self) -> i32 {
+        16 * N as i32
+    }
+
+    /// `LevelHeightAccessor#getMinY`.
+    pub fn min_y(&self) -> i32 {
+        0
+    }
+
+    /// `LevelHeightAccessor#getMaxY`.
+    pub fn max_y(&self) -> i32 {
+        self.height() - 1
+    }
+
+    /// `LevelHeightAccessor#isInsideBuildHeight(int)`.
+    pub fn is_inside_build_height(&self, block_y: i32) -> bool {
+        block_y >= self.min_y() && block_y <= self.max_y()
+    }
+
+    /// `LevelHeightAccessor#isInsideBuildHeight(BlockPos)`.
+    pub fn is_inside_build_height_pos(&self, pos: BlockPos) -> bool {
+        self.is_inside_build_height(pos.y())
+    }
+
+    /// `LevelHeightAccessor#isOutsideBuildHeight(int)`.
+    pub fn is_outside_build_height(&self, block_y: i32) -> bool {
+        block_y < self.min_y() || block_y > self.max_y()
+    }
+
+    /// `LevelHeightAccessor#isOutsideBuildHeight(BlockPos)`.
+    pub fn is_outside_build_height_pos(&self, pos: BlockPos) -> bool {
+        self.is_outside_build_height(pos.y())
+    }
+
+    /// `Level.MAX_LEVEL_SIZE`: the horizontal world bound used by
+    /// `Level#isInWorldBounds`.
+    pub const MAX_LEVEL_SIZE: i32 = 30_000_000;
+
+    /// `Level#isInWorldBounds(BlockPos)`.
+    pub fn is_in_world_bounds(&self, pos: BlockPos) -> bool {
+        self.is_inside_build_height_pos(pos)
+            && pos.x() >= -Self::MAX_LEVEL_SIZE
+            && pos.z() >= -Self::MAX_LEVEL_SIZE
+            && pos.x() < Self::MAX_LEVEL_SIZE
+            && pos.z() < Self::MAX_LEVEL_SIZE
+    }
+
+    /// `Level#isInValidBounds(BlockPos)`: build height plus valid chunk
+    /// coordinates. ChunkPos validity uses the standard ±30M block bound here.
+    pub fn is_in_valid_bounds(&self, pos: BlockPos) -> bool {
+        self.is_in_world_bounds(pos)
+    }
+
+    /// `BlockState#getCollisionShape` for an explicit state at `pos`.
+    pub fn get_block_collision_shape(
+        &self,
+        state: BlockState,
+        pos: BlockPos,
+        context: CollisionContext,
+    ) -> VoxelShape {
+        if state == BlockState::AIR {
+            return Shapes::empty();
+        }
+        let Some(block) = self.palette.get(state) else {
+            return Shapes::empty();
+        };
+        block.collision_shape(ShapeArgs {
+            cluster: self,
+            state: &state,
+            position: &pos,
+            context,
+        })
+    }
+
+    /// `BlockState#getShape` for an explicit state at `pos`.
+    pub fn get_block_shape(
+        &self,
+        state: BlockState,
+        pos: BlockPos,
+        context: CollisionContext,
+    ) -> VoxelShape {
+        if state == BlockState::AIR {
+            return Shapes::empty();
+        }
+        let Some(block) = self.palette.get(state) else {
+            return Shapes::empty();
+        };
+        block.shape(ShapeArgs {
+            cluster: self,
+            state: &state,
+            position: &pos,
+            context,
+        })
+    }
+
+    /// `BlockState#getCollisionShape` at `pos` using the state stored there.
+    pub fn get_collision_shape(&self, pos: BlockPos, context: CollisionContext) -> VoxelShape {
+        let Some(state) = self.get_block_state(pos) else {
+            return Shapes::empty();
+        };
+        self.get_block_collision_shape(state, pos, context)
+    }
+
+    pub fn block_speed_factor(&self, state: BlockState) -> f32 {
+        self.palette
+            .get(state)
+            .map_or(1.0, |block| block.speed_factor(state))
+    }
+
+    pub fn block_jump_factor(&self, state: BlockState) -> f32 {
+        self.palette
+            .get(state)
+            .map_or(1.0, |block| block.jump_factor(state))
+    }
+
+    pub fn block_bounce_restitution(&self, state: BlockState) -> f32 {
+        self.palette
+            .get(state)
+            .map_or(0.0, |block| block.bounce_restitution(state))
+    }
+
+    pub fn block_suppresses_bounce(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.suppresses_bounce(state))
+    }
+
+    pub fn is_climbable(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.is_climbable(state))
+    }
+
+    pub fn is_powder_snow(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.is_powder_snow(state))
+    }
+
+    pub fn is_state_climbable(&self, state: BlockState) -> bool {
+        self.is_climbable(state) || self.is_powder_snow(state)
+    }
+
+    pub fn is_water(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.is_water(state))
+    }
+
+    pub fn is_bubble_column(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.is_bubble_column(state))
+    }
+
+    pub fn block_is_fence(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.is_fence(state))
+    }
+
+    pub fn block_is_wall(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.is_wall(state))
+    }
+
+    pub fn block_is_fence_gate(&self, state: BlockState) -> bool {
+        self.palette
+            .get(state)
+            .is_some_and(|block| block.is_fence_gate(state))
+    }
+
+    /// `BlockBehaviour#bounceOn` for a block state.
+    pub fn bounce_on(&mut self, state: BlockState, pos: BlockPos, fall_distance: f64) {
+        let Some(block) = self.palette.get(state) else {
+            return;
+        };
+        block.bounce_on(BounceOnArgs {
+            cluster: self,
+            state: &state,
+            position: &pos,
+            fall_distance,
+        });
+    }
+
+    fn for_each_block_collision(
+        &self,
+        context: CollisionContext,
+        box_aabb: AABB,
+        mut visitor: impl FnMut(BlockPos, VoxelShape),
+    ) {
+        let entity_shape = Shapes::create_from_aabb(box_aabb);
+        if entity_shape.is_empty() {
+            return;
+        }
+        let x0 = floor_i32(box_aabb.min_x - 1.0e-7) - 1;
+        let x1 = floor_i32(box_aabb.max_x + 1.0e-7) + 1;
+        let y0 = floor_i32(box_aabb.min_y - 1.0e-7) - 1;
+        let y1 = floor_i32(box_aabb.max_y + 1.0e-7) + 1;
+        let z0 = floor_i32(box_aabb.min_z - 1.0e-7) - 1;
+        let z1 = floor_i32(box_aabb.max_z + 1.0e-7) + 1;
+        // Cursor3D order: x varies fastest, then y, then z.
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                if !self.is_inside_build_height(y) {
+                    continue;
+                }
+                for x in x0..=x1 {
+                    if !(-Self::MAX_LEVEL_SIZE..Self::MAX_LEVEL_SIZE).contains(&x)
+                        || !(-Self::MAX_LEVEL_SIZE..Self::MAX_LEVEL_SIZE).contains(&z)
+                    {
+                        continue;
+                    }
+                    let pos = BlockPos::new(x, y, z);
+                    let Some(state) = self.get_block_state(pos) else {
+                        continue;
+                    };
+                    if state == BlockState::AIR {
+                        continue;
+                    }
+                    let shape = self.get_block_collision_shape(state, pos, context);
+                    if shape.is_empty() {
+                        continue;
+                    }
+                    let moved = shape.move_block_pos(pos);
+                    if Shapes::is_shape_full_block(&shape) {
+                        if box_aabb.intersects_xyz(
+                            pos.x() as f64,
+                            pos.y() as f64,
+                            pos.z() as f64,
+                            pos.x() as f64 + 1.0,
+                            pos.y() as f64 + 1.0,
+                            pos.z() as f64 + 1.0,
+                        ) {
+                            visitor(pos, moved);
+                        }
+                    } else if Shapes::join_is_not_empty(&moved, &entity_shape, BooleanOp::And) {
+                        visitor(pos, moved);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `CollisionGetter#getBlockCollisionsFromContext`: every moved block
+    /// collision shape intersecting `box_aabb`, in the same shape model as
+    /// vanilla's `BlockCollisions`.
+    pub fn get_block_collisions(
+        &self,
+        context: CollisionContext,
+        box_aabb: AABB,
+    ) -> Vec<VoxelShape> {
+        let mut shapes = Vec::new();
+        self.for_each_block_collision(context, box_aabb, |_, shape| shapes.push(shape));
+        shapes
+    }
+
+    /// Alias matching `CollisionGetter#getBlockCollisions(Entity, AABB)`.
+    pub fn get_block_collisions_for_box(
+        &self,
+        context: CollisionContext,
+        box_aabb: AABB,
+    ) -> Vec<VoxelShape> {
+        self.get_block_collisions(context, box_aabb)
+    }
+
+    /// `CollisionGetter#findSupportingBlock(Entity, AABB)`: finds the closest
+    /// block center beneath the entity box. Ties use vanilla's `Vec3i`
+    /// ordering (Y, then Z, then X) and keep the larger position.
+    pub fn find_supporting_block(
+        &self,
+        source_position: oxglt_util::math::Vec3,
+        box_aabb: AABB,
+    ) -> Option<BlockPos> {
+        self.find_supporting_block_with_context(
+            CollisionContext::empty(),
+            source_position,
+            box_aabb,
+        )
+    }
+
+    /// Context-aware form of [`Cluster::find_supporting_block`].
+    pub fn find_supporting_block_with_context(
+        &self,
+        context: CollisionContext,
+        source_position: oxglt_util::math::Vec3,
+        box_aabb: AABB,
+    ) -> Option<BlockPos> {
+        let mut main_support: Option<BlockPos> = None;
+        let mut main_support_distance = f64::MAX;
+        self.for_each_block_collision(context, box_aabb, |pos, _| {
+            let distance =
+                pos.dist_to_center_sqr(source_position.x, source_position.y, source_position.z);
+            if distance < main_support_distance
+                || (distance == main_support_distance
+                    && main_support
+                        .is_none_or(|main| main.compare_yzx(&pos) == core::cmp::Ordering::Less))
+            {
+                main_support = Some(pos);
+                main_support_distance = distance;
+            }
+        });
+        main_support
+    }
+
+    /// `Level#getEntityCollisions`: bounding-box shapes of collidable entities
+    /// intersecting `test_area`.
+    pub fn get_entity_collisions<E: Entity<N> + ?Sized>(
+        &self,
+        source: &E,
+        test_area: AABB,
+    ) -> Vec<VoxelShape> {
+        if test_area.size() < 1.0e-7 {
+            return Vec::new();
+        }
+        let test_area = test_area.inflate_all(1.0e-7);
+        let source_id = source.raw_id();
+        let source_uuid = source.get_uuid();
+        let mut shapes = Vec::new();
+        for entity in self.entities() {
+            if (source_id != 0 && entity.raw_id() == source_id)
+                || (!source_uuid.is_nil() && entity.get_uuid() == source_uuid)
+            {
+                continue;
+            }
+            if !source.can_collide_with(entity) {
+                continue;
+            }
+            let bbox = entity.bounding_box();
+            if test_area.intersects(bbox) {
+                shapes.push(Shapes::create_from_aabb(bbox));
+            }
+        }
+        shapes
+    }
+
+    /// `CollisionGetter#noBlockCollision`.
+    pub fn no_block_collision(&self, context: CollisionContext, box_aabb: AABB) -> bool {
+        self.get_block_collisions(context, box_aabb).is_empty()
     }
 
     /// Sets the block state and returns the previous state, or `None` when
