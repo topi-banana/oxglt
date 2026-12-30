@@ -500,7 +500,10 @@ mod tests {
             "observer[facing=north,powered=false]"
         );
         assert!(
-            oxglt_blocks::tnt::primed_tnt_at(&world.cluster, BlockPos::new(-1, y, 0)).is_some()
+            world
+                .entity_snapshots()
+                .iter()
+                .any(|snapshot| snapshot.kind == "primed_tnt")
         );
     }
 
@@ -569,7 +572,10 @@ mod tests {
             "piston[facing=east,extended=false]"
         );
         assert!(
-            oxglt_blocks::tnt::primed_tnt_at(&world.cluster, BlockPos::new(-1, y, 0)).is_some()
+            world
+                .entity_snapshots()
+                .iter()
+                .any(|snapshot| snapshot.kind == "primed_tnt")
         );
     }
 

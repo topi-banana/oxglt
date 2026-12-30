@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+libm = "0.2"
 oxglt-core.workspace = true
 oxglt-util.workspace = true
 uuid.workspace = true

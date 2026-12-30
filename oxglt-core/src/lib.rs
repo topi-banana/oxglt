@@ -15,5 +15,6 @@ pub use entity::{
     MoverType, create_insecure_uuid,
 };
 pub use oxglt_util::math::{AABB, Aabb, BoundingBox, Vec3};
+pub use oxglt_util::random::RandomSource;
 pub use oxglt_util::shape::{BooleanOp, CollisionContext, Shapes, VoxelShape};
 pub use uuid::Uuid;

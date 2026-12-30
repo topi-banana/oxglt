@@ -6,6 +6,7 @@ use oxglt_util::{
     direction::Direction,
     math::floor_i32,
     pos::{BlockPos, ChunkPos},
+    random::RandomSource,
     shape::{BooleanOp, CollisionContext, Shapes, VoxelShape},
 };
 use uuid::Uuid;
@@ -151,6 +152,10 @@ pub struct Cluster<'block, const N: usize> {
     block_ticks: TickScheduler<BlockState, BlockTypeKey>,
     /// `ServerLevelData#getGameTime`, advanced once per tick.
     game_time: u64,
+    /// `Level#random`: the level's `LegacyRandomSource`. Seeded with 0 by
+    /// default so clusters stay deterministic; call [`Cluster::set_random_seed`]
+    /// to choose a world seed.
+    random: RandomSource,
     /// Current depth of the neighbor-update recursion (`NeighborUpdater`).
     neighbor_depth: usize,
     /// Whether neighbor updates are already being drained. Reentrant updates
@@ -233,6 +238,7 @@ impl<'block, const N: usize> Cluster<'block, N> {
             chunks: BTreeMap::new(),
             block_ticks: TickScheduler::new(),
             game_time: 0,
+            random: RandomSource::new(0),
             neighbor_depth: 0,
             neighbor_running: false,
             neighbor_pending: Vec::new(),
@@ -267,6 +273,17 @@ impl<'block, const N: usize> Cluster<'block, N> {
 
     pub const fn game_time(&self) -> u64 {
         self.game_time
+    }
+
+    /// The level's `RandomSource` (`Level#random`).
+    pub fn random_mut(&mut self) -> &mut RandomSource {
+        &mut self.random
+    }
+
+    /// Seeds the level random source like `ServerLevel` construction with a
+    /// world seed.
+    pub fn set_random_seed(&mut self, seed: i64) {
+        self.random.set_seed(seed);
     }
 
     /// Whether wires currently emit signal (`RedStoneWireBlock#shouldSignal`).

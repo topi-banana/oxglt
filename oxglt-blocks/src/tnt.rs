@@ -15,9 +15,19 @@ use oxglt_core::{
         UPDATE_CLIENTS, UPDATE_NEIGHBORS,
     },
     cluster::Cluster,
-    entity::{Entity, EntityData, EntityDimensions, EntityTickArgs, MoveSimulationType, MoverType},
+    entity::{
+        Entity, EntityData, EntityDimensions, EntityTickArgs, MoveSimulationType, MovementEmission,
+        MoverType,
+    },
 };
-use oxglt_util::{blockstate::BlockState, math::Vec3, pos::BlockPos};
+use oxglt_util::{
+    blockstate::BlockState,
+    math::{Vec3, floor_i32},
+    pos::BlockPos,
+    random::RandomSource,
+    shape::CollisionContext,
+};
+use uuid::Uuid;
 
 use crate::note_block::{NOTE_BLOCK_BASE, NOTE_BLOCK_COUNT};
 
@@ -112,7 +122,8 @@ pub fn register<const N: usize>(palette: &mut oxglt_core::palette::Palette<'_, N
 
 /// `TntBlock#prime(Level, BlockPos)`: spawn a primed TNT entity at the block.
 pub fn prime<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos) -> bool {
-    let tnt = PrimedTnt::new(pos);
+    let tnt =
+        PrimedTnt::new_at_with_random(Vec3::at_bottom_center_of(pos), cluster.random_mut(), None);
     cluster.add_entity(Box::new(tnt))
 }
 
@@ -158,112 +169,101 @@ pub fn on_destroyed_by_explosion_with_roll<const N: usize>(
     pos: BlockPos,
     roll: i32,
 ) -> bool {
+    let mut tnt =
+        PrimedTnt::new_at_with_random(Vec3::at_bottom_center_of(pos), cluster.random_mut(), None);
     let fuse = (roll % (DEFAULT_FUSE / 4)) + DEFAULT_FUSE / 8;
-    let mut tnt = PrimedTnt::new(pos);
     tnt.set_fuse(fuse);
     cluster.add_entity(Box::new(tnt))
 }
 
-/// `TntBlock#onDestroyedByExplosion` using the deterministic first roll.
+/// `TntBlock#onDestroyedByExplosion` drawing its fuse roll from the level
+/// random source after the entity constructor's launch-angle draw.
 pub fn on_destroyed_by_explosion<const N: usize>(
     cluster: &mut Cluster<'_, N>,
     pos: BlockPos,
 ) -> bool {
-    on_destroyed_by_explosion_with_roll(cluster, pos, 0)
+    let mut tnt =
+        PrimedTnt::new_at_with_random(Vec3::at_bottom_center_of(pos), cluster.random_mut(), None);
+    let fuse = cluster.random_mut().next_int_bound(DEFAULT_FUSE / 4) + DEFAULT_FUSE / 8;
+    tnt.set_fuse(fuse);
+    cluster.add_entity(Box::new(tnt))
 }
 
-/// A small deterministic xorshift generator used only to vary explosion rays
-/// and chain-reaction fuses, since the core cluster has no `RandomSource`.
-struct ExplosionRandom(u64);
-
-impl ExplosionRandom {
-    fn new(seed: u64) -> Self {
-        Self(if seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            seed
-        })
-    }
-
-    fn next_u32(&mut self) -> u32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        (x >> 16) as u32
-    }
-
-    fn next_f32(&mut self) -> f32 {
-        (self.next_u32() >> 8) as f32 / 16_777_216.0
-    }
+fn lerp(alpha: f64, start: f64, end: f64) -> f64 {
+    start + alpha * (end - start)
 }
 
-fn floor_to_i32(value: f64) -> i32 {
-    let truncated = value as i32;
-    if value < truncated as f64 {
-        truncated - 1
-    } else {
-        truncated
-    }
-}
-
-fn sqrt(value: f64) -> f64 {
-    if value <= 0.0 {
-        return 0.0;
-    }
-    let mut guess = value;
-    for _ in 0..32 {
-        guess = 0.5 * (guess + value / guess);
-    }
-    guess
-}
-
-/// `ServerExplosion#calculateExplodedPositions` + `interactWithBlocks` for a
-/// TNT explosion. Entity damage and item drops have no systems in this crate;
-/// blocks in the blast are removed with flag 3 and TNT blocks caught in the
-/// blast are primed with the shortened fuse.
+/// Legacy block-position explosion helper: centers a `PrimedTnt` blast at
+/// `(x + 0.5, y + height(0.98) * 0.0625, z + 0.5)`.
 pub fn explode_at<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos, power: f32) {
+    let center = Vec3::new(
+        pos.x() as f64 + 0.5,
+        pos.y() as f64 + 0.98_f32 as f64 * 0.0625,
+        pos.z() as f64 + 0.5,
+    );
+    explode_at_position(cluster, center, power, None);
+}
+
+/// Vanilla `Level#explode` entry point at an arbitrary entity center.
+pub fn explode_at_position<const N: usize>(
+    cluster: &mut Cluster<'_, N>,
+    center: Vec3,
+    power: f32,
+    owner_uuid: Option<Uuid>,
+) {
+    explode_internal(cluster, center, power, owner_uuid, None);
+}
+
+/// `PrimedTnt#explode`: blast at the primed entity's block position.
+pub fn explode_primed<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos, power: f32) {
+    explode_at(cluster, pos, power);
+}
+
+struct ExplosionTarget {
+    uuid: Uuid,
+    id: i32,
+    damage: f32,
+    knockback: Vec3,
+}
+
+fn explode_internal<const N: usize>(
+    cluster: &mut Cluster<'_, N>,
+    center: Vec3,
+    power: f32,
+    owner_uuid: Option<Uuid>,
+    source: Option<(Uuid, i32)>,
+) {
     if power <= 0.0 {
         return;
     }
 
-    let center_x = pos.x() as f64 + 0.5;
-    // `PrimedTnt#explode` uses `getY(0.0625)`: entity height 0.98.
-    let center_y = pos.y() as f64 + 0.98 * 0.0625;
-    let center_z = pos.z() as f64 + 0.5;
-
-    let seed = (pos.x() as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (pos.y() as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (pos.z() as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ cluster.game_time().wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    let mut random = ExplosionRandom::new(seed);
     let mut to_blow: Vec<BlockPos> = Vec::new();
-    let max_y = 16 * N as i32 - 1;
-
     for xx in 0..16 {
         for yy in 0..16 {
             for zz in 0..16 {
                 if xx != 0 && xx != 15 && yy != 0 && yy != 15 && zz != 0 && zz != 15 {
                     continue;
                 }
-                let mut xd = xx as f64 / 15.0 * 2.0 - 1.0;
-                let mut yd = yy as f64 / 15.0 * 2.0 - 1.0;
-                let mut zd = zz as f64 / 15.0 * 2.0 - 1.0;
-                let length = sqrt(xd * xd + yd * yd + zd * zd);
-                xd /= length;
-                yd /= length;
-                zd /= length;
+                // `ServerExplosion#calculateExplodedPositions` builds each
+                // ray direction in float arithmetic before normalizing it as
+                // a double.
+                let xd = (xx as f32 / 15.0_f32 * 2.0_f32 - 1.0_f32) as f64;
+                let yd = (yy as f32 / 15.0_f32 * 2.0_f32 - 1.0_f32) as f64;
+                let zd = (zz as f32 / 15.0_f32 * 2.0_f32 - 1.0_f32) as f64;
+                let length = libm::sqrt(xd * xd + yd * yd + zd * zd);
+                let xd = xd / length;
+                let yd = yd / length;
+                let zd = zd / length;
 
-                let mut remaining_power = power * (0.7 + random.next_f32() * 0.6);
-                let mut xp = center_x;
-                let mut yp = center_y;
-                let mut zp = center_z;
+                let mut remaining_power =
+                    power * (0.7_f32 + cluster.random_mut().next_float() * 0.6_f32);
+                let mut xp = center.x;
+                let mut yp = center.y;
+                let mut zp = center.z;
 
                 while remaining_power > 0.0 {
-                    let block_pos =
-                        BlockPos::new(floor_to_i32(xp), floor_to_i32(yp), floor_to_i32(zp));
-                    if block_pos.y() < 0 || block_pos.y() > max_y {
+                    let block_pos = BlockPos::containing(xp, yp, zp);
+                    if !cluster.is_in_world_bounds(block_pos) {
                         break;
                     }
 
@@ -275,17 +275,16 @@ pub fn explode_at<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos, p
                             .palette()
                             .get(state)
                             .map_or(0.0, |block| block.explosion_resistance(state));
-                        remaining_power -= (resistance + 0.3) * 0.3;
-                    }
-
-                    if remaining_power > 0.0 && state != BlockState::AIR {
-                        to_blow.push(block_pos);
+                        remaining_power -= (resistance + 0.3_f32) * 0.3_f32;
+                        if remaining_power > 0.0 {
+                            to_blow.push(block_pos);
+                        }
                     }
 
                     xp += xd * 0.3;
                     yp += yd * 0.3;
                     zp += zd * 0.3;
-                    remaining_power -= 0.22500001;
+                    remaining_power -= 0.22500001_f32;
                 }
             }
         }
@@ -293,6 +292,24 @@ pub fn explode_at<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos, p
 
     to_blow.sort_unstable();
     to_blow.dedup();
+
+    // `ServerExplosion#explode` damages and knocks back entities before the
+    // collected blocks are removed, so exposure rays still see the terrain.
+    let targets = collect_explosion_targets(cluster, center, power, source);
+    for target in targets {
+        let entity = if !target.uuid.is_nil() {
+            cluster.get_entity_mut_by_uuid(target.uuid)
+        } else if target.id != 0 {
+            cluster.get_entity_mut_by_id(target.id)
+        } else {
+            None
+        };
+        if let Some(entity) = entity {
+            entity.hurt_by_explosion(target.damage, owner_uuid);
+            let delta = entity.get_delta_movement();
+            entity.set_delta_movement(delta.add(target.knockback));
+        }
+    }
 
     for block_pos in to_blow {
         let state = cluster
@@ -310,15 +327,154 @@ pub fn explode_at<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos, p
             UPDATE_NEIGHBORS | UPDATE_CLIENTS,
         );
         if tnt {
-            let roll = (random.next_u32() % (DEFAULT_FUSE / 4) as u32) as i32;
-            on_destroyed_by_explosion_with_roll(cluster, block_pos, roll);
+            // `TntBlock#onDestroyedByExplosion`: construct the entity (which
+            // consumes one nextDouble for its launch angle), then roll
+            // `random.nextInt(fuse / 4) + fuse / 8`.
+            let mut primed = PrimedTnt::new_at_with_random(
+                Vec3::at_bottom_center_of(block_pos),
+                cluster.random_mut(),
+                owner_uuid,
+            );
+            let fuse = cluster.random_mut().next_int_bound(DEFAULT_FUSE / 4) + DEFAULT_FUSE / 8;
+            primed.set_fuse(fuse);
+            cluster.add_entity(Box::new(primed));
         }
     }
 }
 
-/// `PrimedTnt#explode`: blast at the primed entity's block position.
-pub fn explode_primed<const N: usize>(cluster: &mut Cluster<'_, N>, pos: BlockPos, power: f32) {
-    explode_at(cluster, pos, power);
+fn collect_explosion_targets<const N: usize>(
+    cluster: &Cluster<'_, N>,
+    center: Vec3,
+    power: f32,
+    source: Option<(Uuid, i32)>,
+) -> Vec<ExplosionTarget> {
+    let mut targets = Vec::new();
+    for entity in cluster.entities() {
+        if entity.is_removed() || entity.ignore_explosion() {
+            continue;
+        }
+        if let Some((source_uuid, source_id)) = source
+            && ((!source_uuid.is_nil() && entity.get_uuid() == source_uuid)
+                || (source_id != 0 && entity.raw_id() == source_id))
+        {
+            continue;
+        }
+
+        let distance_ratio = libm::sqrt(entity.position().distance_to_sqr(center)) / power as f64;
+        if distance_ratio > 1.0 {
+            continue;
+        }
+
+        let dx = entity.get_x() - center.x;
+        let dy = entity.get_explosion_sample_y() - center.y;
+        let dz = entity.get_z() - center.z;
+        let length = libm::sqrt(dx * dx + dy * dy + dz * dz);
+        if length == 0.0 {
+            continue;
+        }
+        let nx = dx / length;
+        let ny = dy / length;
+        let nz = dz / length;
+
+        let seen = get_seen_percent(cluster, entity, center);
+        let impact = (1.0 - distance_ratio) * seen as f64;
+        let damage = (((impact * impact + impact) / 2.0 * 7.0 * power as f64 + 1.0) as i32) as f32;
+        targets.push(ExplosionTarget {
+            uuid: entity.get_uuid(),
+            id: entity.raw_id(),
+            damage,
+            knockback: Vec3::new(nx * impact, ny * impact, nz * impact),
+        });
+    }
+    targets
+}
+
+/// `ServerExplosion#getSeenPercent`: samples the entity bounding box on a
+/// grid and counts the sample points with an unobstructed line to the
+/// explosion center.
+fn get_seen_percent<const N: usize>(
+    cluster: &Cluster<'_, N>,
+    entity: &dyn Entity<N>,
+    center: Vec3,
+) -> f32 {
+    let aabb = entity.bounding_box();
+    let d = 1.0 / ((aabb.max_x - aabb.min_x) * 2.0 + 1.0);
+    let e = 1.0 / ((aabb.max_y - aabb.min_y) * 2.0 + 1.0);
+    let f = 1.0 / ((aabb.max_z - aabb.min_z) * 2.0 + 1.0);
+    let g = (1.0 - libm::floor(1.0 / d) * d) / 2.0;
+    let h = (1.0 - libm::floor(1.0 / f) * f) / 2.0;
+    if d < 0.0 || e < 0.0 || f < 0.0 {
+        return 0.0;
+    }
+
+    let context = CollisionContext::of_entity(entity.get_y(), entity.is_descending());
+    let mut seen = 0_i32;
+    let mut total = 0_i32;
+    let mut k = 0.0_f64;
+    while k <= 1.0 {
+        let mut l = 0.0_f64;
+        while l <= 1.0 {
+            let mut m = 0.0_f64;
+            while m <= 1.0 {
+                let n = lerp(k, aabb.min_x, aabb.max_x);
+                let o = lerp(l, aabb.min_y, aabb.max_y);
+                let p = lerp(m, aabb.min_z, aabb.max_z);
+                let from = Vec3::new(n + g, o, p + h);
+                if !ray_hits_block(cluster, from, center, context) {
+                    seen += 1;
+                }
+                total += 1;
+                m += f;
+            }
+            l += e;
+        }
+        k += d;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        seen as f32 / total as f32
+    }
+}
+
+fn ray_hits_block<const N: usize>(
+    cluster: &Cluster<'_, N>,
+    from: Vec3,
+    to: Vec3,
+    context: CollisionContext,
+) -> bool {
+    let min_x = floor_i32(from.x.min(to.x));
+    let max_x = floor_i32(from.x.max(to.x));
+    let min_y = floor_i32(from.y.min(to.y));
+    let max_y = floor_i32(from.y.max(to.y));
+    let min_z = floor_i32(from.z.min(to.z));
+    let max_z = floor_i32(from.z.max(to.z));
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                let pos = BlockPos::new(x, y, z);
+                if !cluster.is_in_world_bounds(pos) {
+                    continue;
+                }
+                let Some(state) = cluster.get_block_state(pos) else {
+                    continue;
+                };
+                if state == BlockState::AIR {
+                    continue;
+                }
+                let shape = cluster.get_block_collision_shape(state, pos, context);
+                if shape.is_empty() {
+                    continue;
+                }
+                for aabb in shape.to_aabbs() {
+                    if aabb.move_block_pos(pos).clip(from, to).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 impl<const N: usize> Block<N> for TntBlock {
@@ -373,8 +529,10 @@ pub fn dimensions() -> EntityDimensions {
 /// `PrimedTnt`: the primed TNT entity. Its spatial state is the vanilla
 /// `Entity` base state (`EntityData`), including double-precision position,
 /// previous-tick coordinates, chunk position, AABB, velocity and collision
-/// flags. It counts its fuse down every tick and explodes when the fuse
-/// reaches zero.
+/// flags. Every tick it applies gravity, moves with collision and drag,
+/// applies on-ground friction, decrements its fuse and updates its water
+/// state; when the fuse reaches zero it discards itself and explodes at
+/// `getY(0.0625)`.
 #[derive(Debug, Clone, Copy)]
 pub struct PrimedTnt {
     base: EntityData,
@@ -383,6 +541,8 @@ pub struct PrimedTnt {
     explosion_power: f32,
     block_state: BlockState,
     used_portal: bool,
+    owner_uuid: Option<Uuid>,
+    in_water: bool,
 }
 
 impl Deref for PrimedTnt {
@@ -403,29 +563,73 @@ impl PrimedTnt {
     /// `new PrimedTnt(level, x, y, z, owner)` placed at the block's bottom
     /// center, like `TntBlock#prime`: `(x + 0.5, y, z + 0.5)`.
     pub fn new(pos: BlockPos) -> Self {
-        Self::new_at_pos(Vec3::at_bottom_center_of(pos))
+        Self::new_at_pos(Vec3::at_bottom_center_of(pos), None)
     }
 
     /// `new PrimedTnt(level, x, y, z, owner)` with explicit double position.
     pub fn new_at(x: f64, y: f64, z: f64) -> Self {
-        Self::new_at_pos(Vec3::new(x, y, z))
+        Self::new_at_pos(Vec3::new(x, y, z), None)
     }
 
-    fn new_at_pos(position: Vec3) -> Self {
+    /// Block-position constructor carrying the indirect source owner.
+    pub fn new_with_owner(pos: BlockPos, owner_uuid: Option<Uuid>) -> Self {
+        Self::new_at_pos(Vec3::at_bottom_center_of(pos), owner_uuid)
+    }
+
+    /// Explicit-position constructor carrying the indirect source owner.
+    pub fn new_at_with_owner(x: f64, y: f64, z: f64, owner_uuid: Option<Uuid>) -> Self {
+        Self::new_at_pos(Vec3::new(x, y, z), owner_uuid)
+    }
+
+    /// Block-position constructor drawing the launch angle from `random`.
+    pub fn new_with_random(pos: BlockPos, random: &mut RandomSource) -> Self {
+        Self::new_at_with_random(Vec3::at_bottom_center_of(pos), random, None)
+    }
+
+    /// Explicit-position constructor drawing the launch angle from `random`
+    /// like `new PrimedTnt(level, x, y, z, owner)` using `level.random`.
+    pub fn new_at_with_random(
+        position: Vec3,
+        random: &mut RandomSource,
+        owner_uuid: Option<Uuid>,
+    ) -> Self {
+        Self::init(EntityData::new(dimensions()), position, random, owner_uuid)
+    }
+
+    fn new_at_pos(position: Vec3, owner_uuid: Option<Uuid>) -> Self {
+        let base = EntityData::new(dimensions());
+        let bits = base.get_uuid().as_u128();
+        let seed = (bits as u64 ^ (bits >> 64) as u64) as i64;
+        let mut random = RandomSource::new(seed);
+        Self::init(base, position, &mut random, owner_uuid)
+    }
+
+    fn init(
+        base: EntityData,
+        position: Vec3,
+        random: &mut RandomSource,
+        owner_uuid: Option<Uuid>,
+    ) -> Self {
         let mut tnt = Self {
-            base: EntityData::new(dimensions()),
+            base,
             removed: false,
             fuse: DEFAULT_FUSE,
             explosion_power: DEFAULT_EXPLOSION_POWER,
             block_state: TNT_DEFAULT_STATE,
             used_portal: false,
+            owner_uuid,
+            in_water: false,
         };
         tnt.base.set_position(position);
         // `PrimedTnt` constructor: `this.setDeltaMovement(-sin(rot) * 0.02,
-        // 0.2F, -cos(rot) * 0.02)`. With no RandomSource in core, `new`
-        // chooses the canonical zero angle; callers needing variation can
-        // override the velocity with `set_delta_movement`.
-        tnt.base.set_delta_movement_xyz(-0.0, 0.2_f32 as f64, -0.02);
+        // 0.2F, -cos(rot) * 0.02)` with
+        // `rot = level.random.nextDouble() * 6.2831854820251465`.
+        let rotation = random.next_double() * 6.283_185_482_025_146_5;
+        tnt.base.set_delta_movement_xyz(
+            -libm::sin(rotation) * 0.02,
+            0.2_f32 as f64,
+            -libm::cos(rotation) * 0.02,
+        );
         tnt.base.set_old_pos_xyz(position);
         tnt.base.set_requires_precise_position(false);
         tnt
@@ -465,6 +669,111 @@ impl PrimedTnt {
 
     pub fn set_used_portal(&mut self, used: bool) {
         self.used_portal = used;
+    }
+
+    /// Alias for [`PrimedTnt::used_portal`] matching `wasPortalUsed`.
+    pub const fn was_portal_used(&self) -> bool {
+        self.used_portal
+    }
+
+    /// Alias for [`PrimedTnt::set_used_portal`] matching `setPortalUsed`.
+    pub fn set_portal_used(&mut self, used: bool) {
+        self.used_portal = used;
+    }
+
+    /// `PrimedTnt#getOwner`: in this crate the owner is stored by UUID
+    /// because there is no `LivingEntity` base class yet.
+    pub const fn get_owner_uuid(&self) -> Option<Uuid> {
+        self.owner_uuid
+    }
+
+    /// Alias for [`PrimedTnt::get_owner_uuid`].
+    pub const fn owner_uuid(&self) -> Option<Uuid> {
+        self.owner_uuid
+    }
+
+    /// `PrimedTnt#setOwner` UUID-backed equivalent.
+    pub fn set_owner_uuid(&mut self, owner_uuid: Option<Uuid>) {
+        self.owner_uuid = owner_uuid;
+    }
+
+    /// Alias for [`PrimedTnt::set_owner_uuid`].
+    pub fn set_owner(&mut self, owner_uuid: Option<Uuid>) {
+        self.set_owner_uuid(owner_uuid);
+    }
+
+    /// Builder-style owner assignment.
+    pub fn with_owner(mut self, owner_uuid: Uuid) -> Self {
+        self.owner_uuid = Some(owner_uuid);
+        self
+    }
+
+    /// `PrimedTnt#getDefaultGravity`: 0.04 blocks/tick².
+    pub const fn get_default_gravity(&self) -> f64 {
+        0.04
+    }
+
+    /// `Entity#getGravity` for a `PrimedTnt`.
+    pub const fn get_gravity(&self) -> f64 {
+        self.get_default_gravity()
+    }
+
+    /// `Entity#getEffectiveGravity` for a `PrimedTnt`.
+    pub const fn get_effective_gravity(&self) -> f64 {
+        self.get_default_gravity()
+    }
+
+    /// `Entity#applyGravity`.
+    pub fn apply_gravity(&mut self) {
+        let delta = self.base.get_delta_movement();
+        self.base
+            .set_delta_movement_xyz(delta.x, delta.y - self.get_effective_gravity(), delta.z);
+    }
+
+    /// `PrimedTnt#getMovementEmission`: `NONE`.
+    pub const fn get_movement_emission(&self) -> MovementEmission {
+        MovementEmission::None
+    }
+
+    /// Whether the entity currently intersects water.
+    pub const fn is_in_water(&self) -> bool {
+        self.in_water
+    }
+
+    fn update_in_water_state_and_do_fluid_pushing<const N: usize>(
+        &mut self,
+        cluster: &Cluster<'_, N>,
+    ) {
+        // `Entity#updateInWaterStateAndDoFluidPushing` deflates the bounding
+        // box by 1e-3 and scans overlapping fluid states. This crate has no
+        // fluid-state flow model yet, so water detection and the fall-distance
+        // reset are applied.
+        let aabb = self.base.bb.deflate_all(0.001);
+        let min_x = floor_i32(aabb.min_x);
+        let max_x = floor_i32(aabb.max_x);
+        let min_y = floor_i32(aabb.min_y);
+        let max_y = floor_i32(aabb.max_y);
+        let min_z = floor_i32(aabb.min_z);
+        let max_z = floor_i32(aabb.max_z);
+        let mut in_water = false;
+        'scan: for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                for z in min_z..=max_z {
+                    let pos = BlockPos::new(x, y, z);
+                    let Some(state) = cluster.get_block_state(pos) else {
+                        continue;
+                    };
+                    if cluster.is_water(state) && (y as f64 + 1.0) >= aabb.min_y {
+                        in_water = true;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        self.in_water = in_water;
+        if in_water {
+            self.base.fall_distance = 0.0;
+        }
     }
 
     /// `PrimedTnt#getMoveSimulationType`.
@@ -507,13 +816,63 @@ impl<const N: usize> Entity<N> for PrimedTnt {
         MoveSimulationType::ServerAndClient
     }
 
+    fn get_default_gravity(&self) -> f64 {
+        0.04
+    }
+
+    fn get_movement_emission(&self) -> MovementEmission {
+        MovementEmission::None
+    }
+
+    fn is_in_water(&self) -> bool {
+        self.in_water
+    }
+
+    fn get_explosion_sample_y(&self) -> f64 {
+        self.get_y()
+    }
+
+    fn hurt_by_explosion(&mut self, _amount: f32, _owner_uuid: Option<Uuid>) {
+        // `PrimedTnt#hurtServer` always returns false.
+    }
+
     fn tick(&mut self, args: EntityTickArgs<'_, '_, N>) {
+        // `PrimedTnt#tick`.
+        <Self as Entity<N>>::apply_gravity(self);
+        let delta = self.base.get_delta_movement();
+        <Self as Entity<N>>::move_entity(self, args.cluster, MoverType::SELF, delta);
+        self.base
+            .set_delta_movement(self.base.get_delta_movement().scale(0.98));
+        if self.base.on_ground() {
+            self.base
+                .set_delta_movement(self.base.get_delta_movement().multiply_xyz(0.7, -0.5, 0.7));
+        }
+
         let fuse = self.fuse - 1;
         self.fuse = fuse;
         if fuse <= 0 {
-            args.cluster.remove_entity(self.base.pos());
             self.removed = true;
-            explode_at(args.cluster, self.base.pos(), self.explosion_power);
+            if self.base.raw_id() != 0 {
+                args.cluster.remove_entity_by_id(self.base.raw_id());
+            }
+            let position = self.base.position();
+            let center = Vec3::new(
+                position.x,
+                position.y + self.base.get_bb_height() as f64 * 0.0625,
+                position.z,
+            );
+            let source = Some((self.base.get_uuid(), self.base.raw_id()));
+            explode_internal(
+                args.cluster,
+                center,
+                self.explosion_power,
+                self.owner_uuid,
+                source,
+            );
+        } else {
+            self.update_in_water_state_and_do_fluid_pushing(args.cluster);
+            // `Level#broadcastEntityEvent(this, (byte)17)` and the client
+            // smoke particle have no sound/particle layer in this crate.
         }
         self.base.set_requires_precise_position(
             self.base.horizontal_collision || self.base.vertical_collision,
@@ -865,6 +1224,42 @@ impl PrimedTnt {
             .set_requires_precise_position(requires_precise_position);
     }
 
+    pub fn no_physics(&self) -> bool {
+        self.base.no_physics()
+    }
+
+    pub fn set_no_physics(&mut self, no_physics: bool) {
+        self.base.set_no_physics(no_physics);
+    }
+
+    pub fn stuck_speed_multiplier(&self) -> Vec3 {
+        self.base.stuck_speed_multiplier()
+    }
+
+    pub fn set_stuck_speed_multiplier(&mut self, multiplier: Vec3) {
+        self.base.set_stuck_speed_multiplier(multiplier);
+    }
+
+    pub fn make_stuck_in_block(&mut self, state: BlockState, speed_multiplier: Vec3) {
+        self.base.make_stuck_in_block(state, speed_multiplier);
+    }
+
+    pub fn move_dist(&self) -> f32 {
+        self.base.move_dist()
+    }
+
+    pub fn fly_dist(&self) -> f32 {
+        self.base.fly_dist()
+    }
+
+    pub fn fall_distance(&self) -> f64 {
+        self.base.fall_distance()
+    }
+
+    pub fn next_step(&self) -> f32 {
+        self.base.next_step()
+    }
+
     pub fn set_old_pos(&mut self) {
         self.base.set_old_pos();
     }
@@ -1107,7 +1502,10 @@ mod tests {
             c.get_block_state(pos(1, y, 0)),
             Some(observer_state(Direction::North, false))
         );
-        assert!(primed_tnt_at(&c, pos(-1, y, 0)).is_some());
+        assert!(
+            c.entities()
+                .any(|entity| entity.as_any().downcast_ref::<PrimedTnt>().is_some())
+        );
     }
 
     #[test]
@@ -1211,7 +1609,10 @@ mod tests {
         ] {
             assert_eq!(c.get_block_state(pos(x, y + dy, z)), Some(SLIME));
         }
-        assert!(primed_tnt_at(&c, pos(-1, y, 0)).is_some());
+        assert!(
+            c.entities()
+                .any(|entity| entity.as_any().downcast_ref::<PrimedTnt>().is_some())
+        );
     }
 }
 
@@ -1365,8 +1766,115 @@ mod entity_state_tests {
         assert!(!cluster.remove_entity_by_id(10));
     }
 
+    struct WaterBlock;
+    static WATER_BLOCK: WaterBlock = WaterBlock;
+    const WATER_STATE: BlockState = BlockState::new(2400);
+
+    impl<const N: usize> Block<N> for WaterBlock {
+        fn has_collision(&self, _state: BlockState) -> bool {
+            false
+        }
+
+        fn is_water(&self, _state: BlockState) -> bool {
+            true
+        }
+    }
+
+    struct ProbeEntity {
+        base: EntityData,
+        removed: bool,
+        damage: f32,
+        owner_uuid: Option<Uuid>,
+    }
+
+    impl ProbeEntity {
+        fn new(position: Vec3) -> Self {
+            let mut base =
+                EntityData::with_position(EntityDimensions::scalable(0.6, 1.8), position);
+            base.set_old_pos();
+            Self {
+                base,
+                removed: false,
+                damage: 0.0,
+                owner_uuid: None,
+            }
+        }
+    }
+
+    impl<const N: usize> Entity<N> for ProbeEntity {
+        fn entity_state(&self) -> Option<&EntityData> {
+            Some(&self.base)
+        }
+
+        fn entity_state_mut(&mut self) -> Option<&mut EntityData> {
+            Some(&mut self.base)
+        }
+
+        fn is_removed(&self) -> bool {
+            self.removed
+        }
+
+        fn set_removed(&mut self) {
+            self.removed = true;
+        }
+
+        fn clear_removed(&mut self) {
+            self.removed = false;
+        }
+
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+
+        fn hurt_by_explosion(&mut self, amount: f32, owner_uuid: Option<Uuid>) {
+            self.damage += amount;
+            self.owner_uuid = owner_uuid;
+        }
+    }
+
     #[test]
-    fn cluster_tick_snapshots_old_position_and_tnt_updates_precise_flag() {
+    fn primed_tnt_uses_vanilla_random_launch_velocity_and_owner() {
+        let owner = Uuid::from_u128(0x1234_5678_9abc_def0);
+        let mut random = RandomSource::new(42);
+        let tnt = PrimedTnt::new_at_with_random(Vec3::new(1.0, 2.0, 3.0), &mut random, Some(owner));
+        let mut expected = RandomSource::new(42);
+        let angle = expected.next_double() * 6.283_185_482_025_146_5;
+        let delta = tnt.get_delta_movement();
+        assert_eq!(delta.x, -libm::sin(angle) * 0.02);
+        assert_eq!(delta.y, 0.2_f32 as f64);
+        assert_eq!(delta.z, -libm::cos(angle) * 0.02);
+        assert_eq!(tnt.get_owner_uuid(), Some(owner));
+        assert_eq!(tnt.owner_uuid(), Some(owner));
+        assert_eq!(tnt.get_default_gravity(), 0.04);
+        assert_eq!(tnt.get_movement_emission(), MovementEmission::None);
+
+        // The no-level constructor still produces a vanilla launch vector
+        // with horizontal speed 0.02 from a fresh entity UUID seed.
+        let fresh = PrimedTnt::new(BlockPos::new(0, 1, 0));
+        let delta = fresh.get_delta_movement();
+        assert_eq!(delta.y, 0.2_f32 as f64);
+        assert!((libm::sqrt(delta.x * delta.x + delta.z * delta.z) - 0.02).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn cluster_prime_draws_launch_angle_from_level_random() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let pos = BlockPos::new(0, 1, 0);
+        cluster.get_or_create_chunk(pos.chunk_pos());
+        cluster.set_random_seed(0);
+
+        assert!(prime(&mut cluster, pos));
+        let tnt = primed_tnt_at(&cluster, pos).unwrap();
+        let mut expected = RandomSource::new(0);
+        let angle = expected.next_double() * 6.283_185_482_025_146_5;
+        assert_eq!(tnt.get_delta_movement().x, -libm::sin(angle) * 0.02);
+        assert_eq!(tnt.get_delta_movement().z, -libm::cos(angle) * 0.02);
+    }
+
+    #[test]
+    fn primed_tnt_ticks_apply_gravity_move_drag_and_fuse_countdown() {
         let mut palette: Palette<'static, 24> = Palette::new();
         crate::register(&mut palette);
         let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
@@ -1374,12 +1882,124 @@ mod entity_state_tests {
         cluster.get_or_create_chunk(pos.chunk_pos());
 
         let mut tnt = PrimedTnt::new(pos);
-        tnt.set_position(Vec3::new(0.25, 1.0, 0.75));
-        tnt.set_horizontal_collision(true);
+        tnt.set_position(Vec3::new(0.5, 1.0, 0.5));
+        let uuid = tnt.get_uuid();
+        tnt.set_delta_movement_xyz(0.0, 0.2, 0.0);
+        assert!(cluster.add_entity(Box::new(tnt)));
+        cluster.tick();
+
+        let entity = cluster.get_entity_by_uuid(uuid).unwrap();
+        let tnt = entity.as_any().downcast_ref::<PrimedTnt>().unwrap();
+        assert!((tnt.get_y() - 1.16).abs() < 1.0e-12);
+        assert!((tnt.get_delta_movement().y - (0.2 - 0.04) * 0.98).abs() < 1.0e-12);
+        assert_eq!(tnt.get_fuse(), 79);
+        assert_eq!(tnt.xo(), 0.5);
+        assert_eq!(tnt.yo(), 1.0);
+        assert_eq!(tnt.tick_count(), 1);
+    }
+
+    #[test]
+    fn primed_tnt_landing_applies_ground_friction() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let pos = BlockPos::new(0, 1, 0);
+        cluster.get_or_create_chunk(pos.chunk_pos());
+        cluster.set_block_state(BlockPos::new(0, 0, 0), TNT_DEFAULT_STATE);
+
+        let mut tnt = PrimedTnt::new(pos);
+        tnt.set_position(Vec3::new(0.5, 1.0, 0.5));
+        let uuid = tnt.get_uuid();
+        tnt.set_delta_movement_xyz(0.1, 0.0, 0.0);
+        assert!(cluster.add_entity(Box::new(tnt)));
+        cluster.tick();
+
+        let entity = cluster.get_entity_by_uuid(uuid).unwrap();
+        let tnt = entity.as_any().downcast_ref::<PrimedTnt>().unwrap();
+        assert_eq!(tnt.get_y(), 1.0);
+        assert!(tnt.on_ground());
+        assert!(tnt.vertical_collision());
+        assert!((tnt.get_x() - 0.6).abs() < 1.0e-12);
+        // move's 0.98 drag followed by the on-ground (0.7, -0.5, 0.7)
+        // multiplier.
+        assert!((tnt.get_delta_movement().x - 0.1 * 0.98 * 0.7).abs() < 1.0e-12);
+        assert_eq!(tnt.get_delta_movement().y, 0.0);
+        assert_eq!(tnt.get_fuse(), 79);
+        assert!(tnt.requires_precise_position());
+    }
+
+    #[test]
+    fn primed_tnt_updates_water_state_after_moving() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        palette.register(WATER_STATE, &WATER_BLOCK);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let pos = BlockPos::new(0, 2, 0);
+        cluster.get_or_create_chunk(pos.chunk_pos());
+        for y in 0..5 {
+            cluster.set_block_state(BlockPos::new(0, y, 0), WATER_STATE);
+        }
+
+        let mut tnt = PrimedTnt::new(pos);
+        tnt.set_position(Vec3::new(0.5, 2.0, 0.5));
+        let uuid = tnt.get_uuid();
+        tnt.set_delta_movement_xyz(0.0, 0.0, 0.0);
+        assert!(cluster.add_entity(Box::new(tnt)));
+        cluster.tick();
+
+        let entity = cluster.get_entity_by_uuid(uuid).unwrap();
+        let tnt = entity.as_any().downcast_ref::<PrimedTnt>().unwrap();
+        assert!(tnt.is_in_water());
+        assert_eq!(tnt.base.fall_distance(), 0.0);
+    }
+
+    #[test]
+    fn explosion_applies_damage_hook_and_knockback_with_owner() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let tnt_pos = BlockPos::new(0, 2, 0);
+        cluster.get_or_create_chunk(tnt_pos.chunk_pos());
+
+        let owner = Uuid::from_u128(0xfeed_face_cafe_beef);
+        let mut tnt = PrimedTnt::new(tnt_pos);
+        tnt.set_owner_uuid(Some(owner));
+        tnt.set_fuse(1);
+        tnt.set_delta_movement_xyz(0.0, 0.0, 0.0);
+        tnt.base.set_no_physics(true);
+        assert!(cluster.add_entity(Box::new(tnt)));
+
+        let target = ProbeEntity::new(Vec3::new(2.5, 2.0, 0.5));
+        let target_uuid = target.base.get_uuid();
+        assert!(cluster.add_entity(Box::new(target)));
+        cluster.tick();
+
+        assert!(primed_tnt_at(&cluster, tnt_pos).is_none());
+        let entity = cluster.get_entity_by_uuid(target_uuid).unwrap();
+        let probe = entity.as_any().downcast_ref::<ProbeEntity>().unwrap();
+        assert!(probe.damage > 0.0);
+        assert_eq!(probe.owner_uuid, Some(owner));
+        assert!(probe.base.get_delta_movement().x > 0.0);
+    }
+
+    #[test]
+    fn cluster_tick_snapshots_old_position_and_tnt_updates_precise_flag() {
+        let mut palette: Palette<'static, 24> = Palette::new();
+        crate::register(&mut palette);
+        let mut cluster: Cluster<'static, 24> = Cluster::new(palette);
+        let pos = BlockPos::new(0, 1, 0);
+        cluster.get_or_create_chunk(pos.chunk_pos());
+        // Put a floor under the TNT so the tick's downward gravity produces a
+        // vertical collision; `requiresPrecisePosition` follows that collision.
+        cluster.set_block_state(BlockPos::new(0, 0, 0), TNT_DEFAULT_STATE);
+
+        let mut tnt = PrimedTnt::new(pos);
+        tnt.set_position(Vec3::new(0.5, 1.0, 0.5));
+        tnt.set_delta_movement_xyz(0.0, 0.0, 0.0);
         cluster.add_entity(Box::new(tnt));
         cluster.tick();
         let tnt = primed_tnt_at(&cluster, pos).unwrap();
-        assert_eq!((tnt.xo(), tnt.yo(), tnt.zo()), (0.25, 1.0, 0.75));
+        assert_eq!((tnt.xo(), tnt.yo(), tnt.zo()), (0.5, 1.0, 0.5));
         assert!(tnt.requires_precise_position());
         assert_eq!(tnt.tick_count(), 1);
     }

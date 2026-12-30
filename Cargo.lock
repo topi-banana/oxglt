@@ -2330,6 +2330,7 @@ dependencies = [
 name = "oxglt-blocks"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "oxglt-core",
  "oxglt-util",
  "uuid",

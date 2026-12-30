@@ -1693,6 +1693,18 @@ pub trait Entity<const N: usize> {
         self.get_gravity()
     }
 
+    /// `Entity#applyGravity`: adds the effective gravity to vertical velocity,
+    /// or clears vertical velocity when the entity has no gravity.
+    fn apply_gravity(&mut self) {
+        let delta = self.get_delta_movement();
+        if self.is_no_gravity() {
+            self.set_delta_movement(Vec3::new(delta.x, 0.0, delta.z));
+        } else {
+            let gravity = self.get_effective_gravity();
+            self.set_delta_movement(Vec3::new(delta.x, delta.y - gravity, delta.z));
+        }
+    }
+
     /// `Entity#getAirDrag` (protected).
     fn get_air_drag(&self) -> f32 {
         0.98
@@ -1764,6 +1776,24 @@ pub trait Entity<const N: usize> {
     fn can_collide_with(&self, other: &dyn Entity<N>) -> bool {
         other.can_be_collided_with() && !self.is_passenger_of_same_vehicle(other)
     }
+
+    /// `Entity#ignoreExplosion`: whether explosion damage and knockback are
+    /// skipped for this entity.
+    fn ignore_explosion(&self) -> bool {
+        false
+    }
+
+    /// The Y coordinate used for explosion direction/distance calculations.
+    /// Vanilla uses the eye height for most entities and the feet for
+    /// `PrimedTnt`.
+    fn get_explosion_sample_y(&self) -> f64 {
+        self.get_eye_y()
+    }
+
+    /// Explosion damage hook (`Entity#hurtServer` in the explosion path).
+    /// The base entity has no health system, so this is a no-op; entities
+    /// with health override it.
+    fn hurt_by_explosion(&mut self, _amount: f32, _owner_uuid: Option<Uuid>) {}
 
     /// `Entity#setOnGround(boolean)` with supporting-block lookup.
     fn set_on_ground_in_cluster(&mut self, on_ground: bool, cluster: &Cluster<'_, N>) {
