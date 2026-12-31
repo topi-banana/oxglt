@@ -4,6 +4,7 @@ members = [
     "oxglt-core",
     "oxglt-util",
     "oxglt-blocks",
+    "oxglt-worldgen",
     "oxglt-cli",
     "oxglt-cluster-gui-demo",
     "oxglt-render",
