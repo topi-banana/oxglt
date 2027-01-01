@@ -1,13 +1,48 @@
 use oxglt_util::{blockstate::BlockState, pos::BlockPos};
 
+#[derive(Clone)]
 pub struct Chunk<const N: usize> {
     pub sections: [Section; N],
+    /// World Y coordinate of the bottom of section 0. Vanilla overworld chunks
+    /// start at -64 while the original 0-based clusters use 0.
+    min_y: i32,
 }
 
 impl<const N: usize> Chunk<N> {
     pub fn new() -> Self {
         Self {
             sections: core::array::from_fn(|_| Section::new()),
+            min_y: 0,
+        }
+    }
+
+    /// Creates an empty chunk whose section 0 covers world Y `min_y..min_y+16`.
+    pub fn with_min_y(min_y: i32) -> Self {
+        Self {
+            sections: core::array::from_fn(|_| Section::new()),
+            min_y,
+        }
+    }
+
+    pub const fn min_y(&self) -> i32 {
+        self.min_y
+    }
+
+    pub const fn max_y(&self) -> i32 {
+        self.min_y + (N as i32) * 16 - 1
+    }
+
+    /// Returns the section index containing `y` for this chunk's vertical origin.
+    pub fn section_index_for(&self, y: i32) -> Option<usize> {
+        let relative = y.checked_sub(self.min_y)?;
+        if relative < 0 {
+            return None;
+        }
+        let index = relative >> 4;
+        if (index as usize) < N {
+            Some(index as usize)
+        } else {
+            None
         }
     }
 
@@ -23,11 +58,12 @@ impl<const N: usize> Chunk<N> {
     }
 
     pub fn section(&self, y: i32) -> Option<&Section> {
-        self.sections.get(Self::section_index(y)?)
+        self.sections.get(self.section_index_for(y)?)
     }
 
     pub fn section_mut(&mut self, y: i32) -> Option<&mut Section> {
-        self.sections.get_mut(Self::section_index(y)?)
+        let index = self.section_index_for(y)?;
+        self.sections.get_mut(index)
     }
 
     pub fn get_block_state(&self, pos: BlockPos) -> Option<BlockState> {
@@ -58,6 +94,7 @@ impl<const N: usize> Default for Chunk<N> {
     }
 }
 
+#[derive(Clone)]
 pub struct Section {
     data: [[[BlockState; 16]; 16]; 16],
 }

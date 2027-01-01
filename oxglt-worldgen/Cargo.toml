@@ -1,0 +1,9 @@
+[package]
+name = "oxglt-worldgen"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+libm = "0.2"
+oxglt-core.workspace = true
+oxglt-util.workspace = true

@@ -2404,6 +2404,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxglt-worldgen"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "oxglt-core",
+ "oxglt-util",
+]
+
+[[package]]
 name = "palette"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

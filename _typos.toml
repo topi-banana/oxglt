@@ -5,6 +5,7 @@ extend-exclude = ["target", "**/target", "node_modules", "playground/dist"]
 iz = "iz"
 paeth = "paeth"
 lits = "lits"
+replaceables = "replaceables"
 
 [default.extend-identifiers]
 PNGs = "PNGs"
