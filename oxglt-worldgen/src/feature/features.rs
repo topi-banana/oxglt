@@ -359,6 +359,10 @@ fn place_feature_config<const N: usize>(
             origin,
         ),
         FeatureConfig::FreezeTopLayer => place_freeze_top_layer(region, origin, registry),
+        FeatureConfig::FillLayer { height, state } => {
+            place_fill_layer(region, origin, *height, *state)
+        }
+        FeatureConfig::VoidStartPlatform => place_void_start_platform(region, origin),
         FeatureConfig::MonsterRoom => super::extra::place_monster_room(region, random, origin),
         FeatureConfig::Template {
             templates,
@@ -1391,7 +1395,7 @@ fn place_blue_ice<const N: usize>(
     random: &mut dyn RandomSource,
     origin: Pos,
 ) -> bool {
-    let sea_level = crate::generator::OVERWORLD_SEA_LEVEL;
+    let sea_level = region.sea_level;
     if origin.y > sea_level - 1 {
         return false;
     }
@@ -1707,9 +1711,13 @@ fn place_lake<const N: usize>(
                 let state = region.get_block(offset.x, offset.y, offset.z);
                 let fluid_at = region.get_fluid(offset.x, offset.y, offset.z);
                 let biome = region.get_biome(offset.x, offset.y, offset.z);
-                let cold = registry
-                    .climate
-                    .cold_enough_to_snow(biome, offset.x, offset.y, offset.z, 63);
+                let cold = registry.climate.cold_enough_to_snow(
+                    biome,
+                    offset.x,
+                    offset.y,
+                    offset.z,
+                    region.sea_level,
+                );
                 let should_freeze = cold
                     && region.is_inside_build_height(offset.y)
                     && blocks::block_name(state) == "water"
@@ -2672,6 +2680,57 @@ fn underwater_magma_is_valid<const N: usize>(region: &FeatureRegion<N>, pos: Pos
     }
 }
 
+/// `FillLayerFeature.place`: fills the 16x16 chunk column at `min_y + height`
+/// with `state` wherever the current block is air.
+pub(crate) fn place_fill_layer<const N: usize>(
+    region: &mut FeatureRegion<N>,
+    origin: Pos,
+    height: i32,
+    state: u16,
+) -> bool {
+    let y = region.min_y + height;
+    for dx in 0..16 {
+        for dz in 0..16 {
+            let pos = Pos::new(origin.x + dx, y, origin.z + dz);
+            if blocks::is_air(region.get_block(pos.x, pos.y, pos.z)) {
+                region.set_block_pos(pos, state);
+            }
+        }
+    }
+    true
+}
+
+/// `VoidStartPlatformFeature.place`.
+pub(crate) fn place_void_start_platform<const N: usize>(
+    region: &mut FeatureRegion<N>,
+    origin: Pos,
+) -> bool {
+    let current_cx = origin.x.div_euclid(16);
+    let current_cz = origin.z.div_euclid(16);
+    // PLATFORM_OFFSET = (8, 3, 8), PLATFORM_ORIGIN_CHUNK = chunk (0, 0)
+    let distance = |xa: i32, za: i32, xb: i32, zb: i32| (xa - xb).abs().max((za - zb).abs());
+    if distance(current_cx, current_cz, 0, 0) > 1 {
+        return true;
+    }
+    let platform_y = origin.y + 3;
+    let cobblestone = blocks::default_state("cobblestone");
+    let stone = blocks::default_state("stone");
+    let min_x = current_cx * 16;
+    let max_x = min_x + 15;
+    let min_z = current_cz * 16;
+    let max_z = min_z + 15;
+    for z in min_z..=max_z {
+        for x in min_x..=max_x {
+            if distance(8, 8, x, z) <= 16 {
+                let pos = Pos::new(x, platform_y, z);
+                let state = if x == 8 && z == 8 { cobblestone } else { stone };
+                region.set_block_pos(pos, state);
+            }
+        }
+    }
+    true
+}
+
 fn place_freeze_top_layer<const N: usize>(
     region: &mut FeatureRegion<N>,
     origin: Pos,
@@ -2709,13 +2768,9 @@ fn freeze_should_freeze<const N: usize>(
     biome: u16,
     pos: Pos,
 ) -> bool {
-    let warm = !registry.climate.cold_enough_to_snow(
-        biome,
-        pos.x,
-        pos.y,
-        pos.z,
-        crate::generator::OVERWORLD_SEA_LEVEL,
-    );
+    let warm = !registry
+        .climate
+        .cold_enough_to_snow(biome, pos.x, pos.y, pos.z, region.sea_level);
     if warm {
         return false;
     }
@@ -2739,13 +2794,9 @@ fn freeze_should_snow<const N: usize>(
     if !def.has_precipitation {
         return false;
     }
-    let cold = registry.climate.cold_enough_to_snow(
-        biome,
-        pos.x,
-        pos.y,
-        pos.z,
-        crate::generator::OVERWORLD_SEA_LEVEL,
-    );
+    let cold = registry
+        .climate
+        .cold_enough_to_snow(biome, pos.x, pos.y, pos.z, region.sea_level);
     if !cold {
         return false;
     }

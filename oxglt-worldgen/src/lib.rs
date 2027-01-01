@@ -42,7 +42,12 @@ pub mod postprocess;
 pub mod structure;
 pub mod terrain;
 
-pub use flat::{FlatCache, FlatGenerator, FlatLayer};
+pub use flat::{
+    FlatCache, FlatGenerator, FlatGeneratorSettings, FlatLayer, FlatLevelCache, FlatLevelGenerator,
+    FlatLevelGeneratorPreset, FlatLevelGeneratorSettings, FlatLevelPreset, FlatLevelSource,
+    FlatPreset, FlatSettings, SuperflatCache, SuperflatGenerator, SuperflatPreset,
+    SuperflatSettings, VanillaFlatGenerator, VanillaSuperflatGenerator,
+};
 pub use generator::{
     EndGenerator, GenerationPhase, NetherGenerator, NoiseDimensionCache, OverworldCache,
     OverworldGenerator, TerrainEntry, WorldGenerator,

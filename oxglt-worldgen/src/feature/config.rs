@@ -239,6 +239,11 @@ pub enum FeatureConfig {
         placement_probability_per_valid_position: f32,
     },
     FreezeTopLayer,
+    FillLayer {
+        height: i32,
+        state: u16,
+    },
+    VoidStartPlatform,
     MonsterRoom,
     Template {
         templates: Vec<(i32, TemplateEntry)>,
@@ -792,6 +797,11 @@ impl Loader {
                 ),
             },
             "freeze_top_layer" => FeatureConfig::FreezeTopLayer,
+            "fill_layer" => FeatureConfig::FillLayer {
+                height: json_i32(j, "height"),
+                state: parse_state(j.get("state").expect("fill_layer state")),
+            },
+            "void_start_platform" => FeatureConfig::VoidStartPlatform,
             "monster_room" => FeatureConfig::MonsterRoom,
             "template" => {
                 let mut entries = Vec::new();

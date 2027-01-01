@@ -28,7 +28,7 @@ use crate::terrain::{build_overworld_terrain, resolve_noise_biome, NoiseBiomeChu
 const OVERWORLD_SECTIONS: usize = 24;
 const OVERWORLD_MIN_Y: i32 = -64;
 const OVERWORLD_HEIGHT: i32 = 384;
-pub(crate) const OVERWORLD_SEA_LEVEL: i32 = 63;
+const OVERWORLD_SEA_LEVEL: i32 = 63;
 
 /// Generation phases in vanilla `ChunkStatus` order. `PERF` is not part of the
 /// game; stages are grouped exactly as the vanilla terrain pipeline:
@@ -46,7 +46,7 @@ pub enum GenerationPhase {
 }
 
 impl GenerationPhase {
-    const ALL: [GenerationPhase; 6] = [
+    pub(crate) const ALL: [GenerationPhase; 6] = [
         GenerationPhase::StructureStarts,
         GenerationPhase::StructureReferences,
         GenerationPhase::NoiseBiomes,
@@ -263,7 +263,7 @@ impl<'a> StructureWorld for GeneratorStructureWorld<'a> {
     }
 }
 
-fn possible_set(
+pub(crate) fn possible_set(
     set: &crate::structure::registry::StructureSetDef,
     registry: &StructureRegistry,
     possible: &[u16],
@@ -420,7 +420,7 @@ fn fastutil_set_order(keys_in_order: &[i64]) -> Vec<i64> {
     out
 }
 
-fn build_structure_references(
+pub(crate) fn build_structure_references(
     starts_map: &BTreeMap<(i32, i32), Vec<Rc<StructureStart>>>,
     cx: i32,
     cz: i32,

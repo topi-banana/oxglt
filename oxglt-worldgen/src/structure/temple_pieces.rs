@@ -46,6 +46,11 @@ pub struct DesertPyramidPiece {
 }
 
 impl DesertPyramidPiece {
+    pub(crate) fn reset_post_process_state(&mut self) {
+        self.has_placed_chest = [false; 4];
+        self.potential_suspicious_sand_world_positions.clear();
+    }
+
     pub(crate) fn new(random: &mut dyn RandomSource, west: i32, north: i32) -> Self {
         let dir = horizontal_direction(random);
         let bbox = make_bounding_box(west, 64, north, dir, 21, 15, 21);
@@ -890,6 +895,13 @@ pub struct JungleTemplePiece {
 }
 
 impl JungleTemplePiece {
+    pub(crate) fn reset_post_process_state(&mut self) {
+        self.placed_main_chest = false;
+        self.placed_hidden_chest = false;
+        self.placed_trap1 = false;
+        self.placed_trap2 = false;
+    }
+
     pub(crate) fn new(random: &mut dyn RandomSource, west: i32, north: i32) -> Self {
         let dir = horizontal_direction(random);
         let bbox = make_bounding_box(west, 64, north, dir, 12, 10, 15);

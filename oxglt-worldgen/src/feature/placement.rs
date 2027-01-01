@@ -1057,7 +1057,13 @@ impl PlacementModifier {
     ) {
         match self {
             PlacementModifier::Biome => {
-                if let Some(feature_idx) = top_feature {
+                if region.flat_biome_features {
+                    // The flat generator's adjusted feature sets contain every
+                    // feature that is placed through this phase.
+                    if top_feature.is_some() {
+                        output.push(origin);
+                    }
+                } else if let Some(feature_idx) = top_feature {
                     let biome = region.get_biome(origin.x, origin.y, origin.z);
                     if biome_has_feature_for(region.dimension, biome, feature_idx) {
                         output.push(origin);
