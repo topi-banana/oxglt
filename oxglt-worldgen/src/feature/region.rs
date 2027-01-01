@@ -322,6 +322,31 @@ impl BiomeResolverChunk {
         Self::new_with_bounds(chunk_x, chunk_z, seed, -64, 384, noise_fn)
     }
 
+    pub(crate) fn new_fixed(
+        chunk_x: i32,
+        chunk_z: i32,
+        min_y: i32,
+        height: i32,
+        biome: u16,
+    ) -> Self {
+        let min_quart_x = chunk_x * 4 - 1;
+        let min_quart_y = min_y / 4 - 1;
+        let min_quart_z = chunk_z * 4 - 1;
+        let y_size = (height / 4 + 2) as usize;
+        Self {
+            chunk_x,
+            chunk_z,
+            min_quart_x,
+            min_quart_y,
+            min_quart_z,
+            y_size,
+            min_y,
+            height,
+            noise: vec![biome; 6 * y_size * 6],
+            fiddle: vec![[0.0f64; 3]; 6 * y_size * 6],
+        }
+    }
+
     pub(crate) fn new_with_bounds<F>(
         chunk_x: i32,
         chunk_z: i32,
@@ -477,6 +502,9 @@ pub(crate) struct FeatureRegion<const N: usize> {
     pub(crate) anchor_height: i32,
     pub(crate) sea_level: i32,
     pub(crate) dimension: DimensionKind,
+    /// Fixed-biome superflat worlds use the flat generator's adjusted biome
+    /// feature sets rather than the per-dimension tables.
+    pub(crate) flat_biome_features: bool,
     pub(crate) seed: i64,
     pub(crate) main_random_factory: PositionalRandomFactory,
     pub(crate) level_random: PositionalRandom,
@@ -496,6 +524,7 @@ impl<const N: usize> FeatureRegion<N> {
             anchor_height: height,
             sea_level: 63,
             dimension: DimensionKind::Overworld,
+            flat_biome_features: false,
             seed: 0,
             main_random_factory: PositionalRandomFactory::Legacy { seed: 0 },
             level_random: PositionalRandom::Legacy(LegacyRandom::new(0)),
@@ -861,6 +890,48 @@ impl<const N: usize> FeatureRegion<N> {
                 }
             }
             "hanging_roots" => blocks::is_face_sturdy(self.get_block(x, y + 1, z), Direction::Down),
+            "ladder" => {
+                let facing =
+                    Direction::from_name(blocks::property(state, "facing").unwrap_or("north"));
+                let support = self.get_block(
+                    x - facing.step_x(),
+                    y - facing.step_y(),
+                    z - facing.step_z(),
+                );
+                blocks::is_face_sturdy(support, facing)
+            }
+            name if name.ends_with("wall_torch") => {
+                let facing =
+                    Direction::from_name(blocks::property(state, "facing").unwrap_or("north"));
+                let support = self.get_block(
+                    x - facing.step_x(),
+                    y - facing.step_y(),
+                    z - facing.step_z(),
+                );
+                blocks::is_face_sturdy(support, facing)
+            }
+            name if name.ends_with("torch") && name != "torchflower" => {
+                blocks::can_support_center(self.get_block(x, y - 1, z), Direction::Up)
+            }
+            name if name.ends_with("_button") => {
+                let face = blocks::property(state, "face").unwrap_or("wall");
+                let facing =
+                    Direction::from_name(blocks::property(state, "facing").unwrap_or("north"));
+                match face {
+                    "floor" => blocks::is_face_sturdy(self.get_block(x, y - 1, z), Direction::Up),
+                    "ceiling" => {
+                        blocks::is_face_sturdy(self.get_block(x, y + 1, z), Direction::Down)
+                    }
+                    _ => {
+                        let support = self.get_block(
+                            x - facing.step_x(),
+                            y - facing.step_y(),
+                            z - facing.step_z(),
+                        );
+                        blocks::is_face_sturdy(support, facing)
+                    }
+                }
+            }
             "ice_crystal" => {
                 let facing = blocks::property(state, "facing").unwrap_or("up");
                 let d = Direction::from_name(facing);

@@ -32,6 +32,20 @@ pub struct StructureStart {
 }
 
 impl StructureStart {
+    /// Resets one-time post-processing flags so a cached start can be
+    /// replayed into a fresh chunk region (feature-phase simulation).
+    pub(crate) fn reset_post_process_state(&self) {
+        for piece in &self.pieces {
+            match piece {
+                StructurePiece::Stronghold(p) => p.borrow_mut().reset_post_process_state(),
+                StructurePiece::Mineshaft(p) => p.borrow_mut().reset_post_process_state(),
+                StructurePiece::DesertPyramid(p) => p.borrow_mut().reset_post_process_state(),
+                StructurePiece::JungleTemple(p) => p.borrow_mut().reset_post_process_state(),
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn piece_bounding_box(&self) -> BBox {
         let mut iter = self.pieces.iter();
         let first = iter.next().expect("start has pieces");

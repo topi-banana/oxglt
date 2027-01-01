@@ -1395,7 +1395,7 @@ pub(crate) fn place_iceberg<const N: usize>(
     random: &mut dyn RandomSource,
     origin: Pos,
 ) -> bool {
-    let origin = Pos::new(origin.x, crate::generator::OVERWORLD_SEA_LEVEL, origin.z);
+    let origin = Pos::new(origin.x, region.sea_level, origin.z);
     let snow_on_top = random.next_double() > 0.7;
     let shape_angle = random.next_double() * 2.0 * core::f64::consts::PI;
     let shape_ellipse_a = 11 - random.next_int_bound(5);

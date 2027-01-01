@@ -103,6 +103,18 @@ pub struct StrongholdPiece {
 }
 
 impl StrongholdPiece {
+    pub(crate) fn reset_post_process_state(&mut self) {
+        match &mut self.kind {
+            StrongholdKind::ChestCorridor { has_placed_chest } => {
+                *has_placed_chest = false;
+            }
+            StrongholdKind::PortalRoom { has_placed_spawner } => {
+                *has_placed_spawner = false;
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn bbox(&self) -> BBox {
         self.base.bbox
     }
@@ -1014,7 +1026,7 @@ pub(crate) fn find_stronghold(context: &mut StructureContext) -> Option<Generati
         move_below_sea_level(
             &mut pieces,
             context.sea_level(),
-            context.min_y(),
+            context.generator_min_y(),
             &mut context.random,
             10,
         );

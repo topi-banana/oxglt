@@ -94,6 +94,12 @@ pub struct MineshaftPiece {
 }
 
 impl MineshaftPiece {
+    pub(crate) fn reset_post_process_state(&mut self) {
+        if let MineshaftKind::Corridor(c) = &mut self.kind {
+            c.has_placed_spider = false;
+        }
+    }
+
     pub(crate) fn bbox(&self) -> BBox {
         self.base.bbox
     }
@@ -1045,7 +1051,7 @@ pub(crate) fn find_mineshaft(context: &mut StructureContext, mesa: bool) -> Opti
         offset_pieces(&mut pieces, dy);
         dy
     } else {
-        let min_y = context.min_y();
+        let min_y = context.generator_min_y();
         move_below_sea_level(&mut pieces, sea, min_y, &mut context.random, 10)
     };
     Some(GenerationStub::new(start_pos.offset(0, dy, 0), pieces))

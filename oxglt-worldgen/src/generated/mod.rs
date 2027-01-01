@@ -7,6 +7,7 @@ pub(crate) mod blocks;
 pub mod carvers;
 pub mod density;
 pub(crate) mod feature_data;
+pub(crate) mod flat_data;
 pub mod material;
 pub mod noise;
 pub(crate) mod processor_data;

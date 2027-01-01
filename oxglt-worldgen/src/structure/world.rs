@@ -10,6 +10,11 @@ use super::registry::{StructureDef, StructureRegistry};
 
 pub(crate) trait StructureWorld {
     fn min_y(&self) -> i32;
+    /// `ChunkGenerator.getMinY()`. This differs from the chunk/height-accessor
+    /// `minY` for the vanilla superflat generator (0 vs -64).
+    fn generator_min_y(&self) -> i32 {
+        self.min_y()
+    }
     fn height(&self) -> i32;
     fn sea_level(&self) -> i32;
     fn gen_depth(&self) -> i32 {
@@ -69,6 +74,9 @@ impl<'a> StructureContext<'a> {
 
     pub(crate) fn min_y(&self) -> i32 {
         self.world.min_y()
+    }
+    pub(crate) fn generator_min_y(&self) -> i32 {
+        self.world.generator_min_y()
     }
     pub(crate) fn max_y(&self) -> i32 {
         self.world.min_y() + self.world.height() - 1
